@@ -186,7 +186,10 @@ describe 'peadm::backup' do
   end
 
   context 'custom backup that selects an app database while another, unselected one is missing' do
-    let(:existing_dbs) { ['pe-activity', 'pe-orchestrator', 'pe-rbac', 'pe-hac', 'postgres'] }
+    # everything but pe-workflow exists, so a warning would name exactly workflow
+    let(:existing_dbs) do
+      ['pe-activity', 'pe-orchestrator', 'pe-rbac', 'pe-inventory', 'pe-hac', 'pe-patching', 'pe-infra-assistant', 'postgres']
+    end
 
     it 'only reports on the selected databases' do
       only_hac = { 'activity' => false, 'ca' => false, 'classifier' => false, 'code' => false, 'config' => false,
