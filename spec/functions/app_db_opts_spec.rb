@@ -18,7 +18,15 @@ describe 'peadm::app_db_opts' do
     is_expected.to run.with_params('2023.8.0').and_return(['inventory', 'hac'])
   end
 
-  it 'adds the PE 2025 app databases' do
+  it 'adds patching on PE 2025.0' do
+    is_expected.to run.with_params('2025.0.0').and_return(['inventory', 'hac', 'patching'])
+  end
+
+  it 'adds infra-assistant on PE 2025.3' do
+    is_expected.to run.with_params('2025.3.0').and_return(['inventory', 'hac', 'patching', 'infra-assistant'])
+  end
+
+  it 'adds workflow on PE 2025.6' do
     is_expected.to run.with_params('2025.6.0').and_return(['inventory', 'hac', 'patching', 'infra-assistant', 'workflow'])
   end
 

@@ -2,7 +2,8 @@
 #
 # @param targets This should be the primary puppetserver for the puppet cluster
 # @param restore_type Choose from `recovery`, `recovery-db`, `custom` and `migration`
-# @param restore A hash of custom backup options, see the peadm::recovery_opts_default() function for the default values
+# @param restore A hash of custom restore options. With `restore_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
+#   (everything on); the other restore types ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default()
 # @param input_file The file containing the backup to restore from
 # @param console_password
 #   The console admin password of the primary the backup was taken from.
@@ -70,6 +71,14 @@ plan peadm::restore (
     fail_plan($error)
   }
 
+  # The PE version of the target. The cluster configuration loaded from the
+  # backup describes the source cluster, so its version says nothing about
+  # which databases the target has: treat the version as unknown in that case.
+  $target_pe_version = ($_cluster == undef or getvar('_cluster.params') == undef) ? {
+    true    => undef,
+    default => getvar('cluster.pe_version'),
+  }
+
   $arch = peadm::assert_supported_architecture(
     getvar('cluster.params.primary_host'),
     getvar('cluster.params.replica_host'),
@@ -130,15 +139,16 @@ plan peadm::restore (
     $ca_restore_check = 'skip'
   }
 
-  # The app databases (hac, patching, ...) that exist for the PE version of this
-  # cluster and were selected come from peadm::pe_db_names. Backups made before
-  # they were backed up (PE-47071) have no dump for them, so only restore the
-  # ones whose dump is in the backup. When the PE version is unknown there are
-  # none, as before.
-  $selected_app_dbs = peadm::app_db_opts(getvar('cluster.pe_version')).filter |$key| {
+  # The app databases (hac, patching, ...) that exist for the PE version of the
+  # target and are selected in recovery_opts (names from peadm::app_db_opts).
+  # When the PE version is unknown there are none, as before.
+  $selected_app_dbs = peadm::app_db_opts($target_pe_version).filter |$key| {
     $recovery_opts[$key] == true
   }
 
+  # Backups made before app databases were backed up (PE-47071) have no dump
+  # for them, so only restore the ones whose dump is in the backup. The probe is
+  # skipped when none are selected, because run_command needs a command.
   if $selected_app_dbs.empty {
     $app_dbs_in_backup = []
   } else {
@@ -146,10 +156,15 @@ plan peadm::restore (
     $app_db_probe = $selected_app_dbs.map |$key| {
       "(test -d ${shellquote($recovery_directory)}/${key}/pe-${key}.dump.d && echo ${key}) || true"
     }.join('; ')
+    # split() of empty output gives an empty string, which the filter drops
     $app_dbs_in_backup = run_command($app_db_probe, $primary_target).first['stdout'].split(/\s+/).filter |$key| {
       $key in $selected_app_dbs
     }
 # lint:endignore
+    $app_dbs_not_in_backup = $selected_app_dbs - $app_dbs_in_backup
+    unless $app_dbs_not_in_backup.empty {
+      out::message("Warning: not restoring the app databases ${app_dbs_not_in_backup.join(', ')}: their dumps are not in the backup")
+    }
   }
 
   $restore_databases = ({

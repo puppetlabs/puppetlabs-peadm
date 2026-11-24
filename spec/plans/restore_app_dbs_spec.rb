@@ -34,7 +34,7 @@ describe 'peadm::restore' do
       # pe-ca restore is out of scope here: no pe-ca dump, so report 'skip'
       stdout = if command.include?('pe-ca.dump.d')
                  'skip'
-               elsif command.include?('.dump.d && echo ')
+               elsif app_db_probe?(command)
                  # the probe for the app database dumps present in the backup
                  dumps_in_backup.join("\n")
                else
@@ -42,6 +42,11 @@ describe 'peadm::restore' do
                end
       Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'stdout' => stdout }) })
     end
+  end
+
+  # the command that checks which app database dumps are in the backup
+  def app_db_probe?(command)
+    command.include?('test -d') && command.include?('.dump.d') && !command.include?('pe-ca.dump.d')
   end
 
   def restored_databases
@@ -67,6 +72,11 @@ describe 'peadm::restore' do
     context 'when the backup has only some app database dumps (backups made before this fix)' do
       let(:dumps_in_backup) { ['hac'] }
 
+      it 'warns about the selected app databases it skips' do
+        expect_out_message.with_params('Warning: not restoring the app databases inventory, patching, infra-assistant, workflow: their dumps are not in the backup')
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+      end
+
       it 'skips the app databases whose dump is not in the backup' do
         expect(run_plan('peadm::restore', migration_params)).to be_ok
         expect(restored_databases).to include('pe-hac')
@@ -83,13 +93,50 @@ describe 'peadm::restore' do
       end
     end
 
+    context 'on PE 2025.3 (before workflow)' do
+      let(:pe_version) { '2025.3.0' }
+
+      it 'restores only the app databases that version has' do
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+        expect(restored_databases).to include('pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-inventory')
+        expect(restored_databases).not_to include('pe-workflow', 'pe-code-manager')
+      end
+    end
+
+    context 'on PE 2023.7 (before hac)' do
+      let(:pe_version) { '2023.7.0' }
+
+      it 'restores only inventory of the app databases' do
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+        expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb', 'pe-inventory'])
+      end
+    end
+
+    # When the target's cluster configuration can't be read, the plan loads the
+    # one in the backup, which describes the source cluster. Its PE version says
+    # nothing about the databases the target has, so it must not select them.
+    context 'when the cluster configuration is loaded from the backup' do
+      it 'does not take the PE version from the backup' do
+        allow_task('peadm::get_peadm_config').always_return({})
+        file = Tempfile.new(['peadm_config', '.json'])
+        file.write({ 'params' => { 'primary_host' => 'primary', 'primary_postgresql_host' => 'postgres' }, 'pe_version' => '2026.0.0' }.to_json)
+        file.close
+        allow_download("#{recovery_dir}/peadm/peadm_config.json").return do |targets, _source, _destination, _params|
+          Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'path' => file.path }) })
+        end
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+        expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb'])
+        expect(call_log.none? { |c| app_db_probe?(c) }).to be true
+      end
+    end
+
     context 'when the PE version is not reported' do
       let(:pe_version) { nil }
 
       it 'restores only the original databases and does not probe the backup for app databases' do
         expect(run_plan('peadm::restore', migration_params)).to be_ok
         expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb'])
-        expect(call_log.none? { |c| c.include?('.dump.d && echo ') }).to be true
+        expect(call_log.none? { |c| app_db_probe?(c) }).to be true
       end
     end
   end
@@ -104,6 +151,9 @@ describe 'peadm::restore' do
                  'restore' => none.merge('workflow' => true) }
       expect(run_plan('peadm::restore', params)).to be_ok
       expect(restored_databases).to eq(['pe-workflow'])
+      probe = call_log.find { |c| app_db_probe?(c) }
+      expect(probe).to include('workflow/pe-workflow.dump.d')
+      expect(probe).not_to include('hac')
     end
   end
 

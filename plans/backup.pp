@@ -1,8 +1,9 @@
 # @summary Backup puppet primary configuration
 #
 # @param targets This should be the primary puppetserver for the puppet cluster
-# @param backup_type Currently, the recovery and custom backup types are supported
-# @param backup A hash of custom backup options, see the peadm::recovery_opts_default() function for the default values
+# @param backup_type The `recovery`, `custom` and `migration` backup types are supported
+# @param backup A hash of custom backup options. With `backup_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
+#   (everything on); the other backup types ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default()
 # @param output_directory The directory to place the backup in
 # @example 
 #   bolt plan run peadm::backup -t primary1.example.com
@@ -73,6 +74,7 @@ plan peadm::backup (
   # from peadm::pe_db_names, so a new PE database is picked up without a second
   # list here. They live with the primary, like the orchestrator database. When
   # the PE version is unknown there are none, as before. (PE-47071)
+  # The option key is the database name without the `pe-` prefix.
   $app_databases = Hash(peadm::app_db_opts(getvar('cluster.pe_version')).map |$key| { [$key, $primary_target] })
 
   $backup_databases = ({

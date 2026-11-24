@@ -68,7 +68,7 @@ To customize the items you back up, first create a JSON file in which you define
   }
 }
 ```
-Options you leave out of the `backup` parameter default to `true`. This includes the options for the app databases that exist for your PE version: `hac`, `patching`, `infra-assistant`, `workflow`, `inventory` and, on PE 2026.0 and later, `code-manager`. The list of databases is derived from `peadm::pe_db_names`, so a database that your PE version does not have is never dumped. To leave one out, set it to `false`, for example `"hac": false`. The example above does not list them, so it also backs up the app databases. The `migration` backup type includes them too. The `recovery` type does not back them up separately because they are part of the `config` scope that `puppet-backup` saves.
+With `backup_type` set to `custom`, options you leave out of the `backup` parameter default to `true`. This includes the options for the app databases that exist for your PE version: `hac`, `patching`, `infra-assistant`, `workflow`, `inventory` and, on PE 2026.0 and later, `code-manager`. The list of databases is derived from `peadm::pe_db_names`, so a database that your PE version does not have is never dumped. These databases add to the backup size and time, so to leave one out, set it to `false`, for example `"hac": false`. The example above does not list them, so it also backs up the app databases. The `migration` backup type includes them too. The `recovery` type does not dump them separately; it relies on `puppet-backup`.
 
 When you have created the JSON file specifying your custom backup, run the `peadm::backup` plan, including the `--params` option and specifying the relevant filename (and file path if necessary). For example:  
 ```
@@ -93,7 +93,7 @@ To customize the items you restore, create a JSON file in which you define the `
 }
 ```
 
-As with `backup`, options left out of the `restore` parameter default to `true`, including the app database options. An app database is restored only if its dump is in the backup, so backups made by older versions of PEADM, which did not contain these dumps, still restore.
+As with `backup`, with `restore_type` set to `custom` the options left out of the `restore` parameter default to `true`, including the app database options. An app database is restored only if its dump is in the backup, and the plan warns about the ones it skips, so backups made by older versions of PEADM, which did not contain these dumps, still restore.
 
 When you have created the JSON file specifying your custom restore options, run the `peadm::restore` plan, including the `--params` option and specifying the relevant filename (and file path if necessary). For example:
 ```

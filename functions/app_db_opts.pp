@@ -7,9 +7,10 @@
 # second list to keep in sync.
 #
 # The databases with their own handling are left out: `activity`, `orchestrator`
-# and `rbac` are always backed up and restored through their own recovery
-# options, `classifier` goes through the classification API, `ca` has its
-# own option and `puppetdb` is not in `peadm::pe_db_names`.
+# and `rbac` have their own recovery options, `classifier` goes through the
+# classification API, `ca` has its own option and its own handling, and
+# `puppetdb` is not in `peadm::pe_db_names`. The option name is the database
+# name without the `pe-` prefix, which is why some are hyphenated.
 #
 # @param pe_ver The PE version of the cluster, or undef when it is unknown
 # @return The recovery option names, e.g. `['inventory', 'hac', 'patching']`. Empty when the version is unknown.

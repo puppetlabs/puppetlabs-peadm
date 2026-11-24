@@ -174,9 +174,10 @@ databases, so a database added there is backed up and restored without a
 second list to keep in sync.
 
 The databases with their own handling are left out: `activity`, `orchestrator`
-and `rbac` are always backed up and restored through their own recovery
-options, `classifier` goes through the classification API, `ca` has its
-own option and `puppetdb` is not in `peadm::pe_db_names`.
+and `rbac` have their own recovery options, `classifier` goes through the
+classification API, `ca` has its own option and its own handling, and
+`puppetdb` is not in `peadm::pe_db_names`. The option name is the database
+name without the `pe-` prefix, which is why some are hyphenated.
 
 #### `peadm::app_db_opts(Optional[String] $pe_ver = undef)`
 
@@ -187,9 +188,10 @@ databases, so a database added there is backed up and restored without a
 second list to keep in sync.
 
 The databases with their own handling are left out: `activity`, `orchestrator`
-and `rbac` are always backed up and restored through their own recovery
-options, `classifier` goes through the classification API, `ca` has its
-own option and `puppetdb` is not in `peadm::pe_db_names`.
+and `rbac` have their own recovery options, `classifier` goes through the
+classification API, `ca` has its own option and its own handling, and
+`puppetdb` is not in `peadm::pe_db_names`. The option name is the database
+name without the `pe-` prefix, which is why some are hyphenated.
 
 Returns: `Array[String]` The recovery option names, e.g. `['inventory', 'hac', 'patching']`. Empty when the version is unknown.
 
@@ -2239,7 +2241,7 @@ This should be the primary puppetserver for the puppet cluster
 
 Data type: `Enum['recovery', 'custom', 'migration']`
 
-Currently, the recovery and custom backup types are supported
+The `recovery`, `custom` and `migration` backup types are supported
 
 Default value: `'recovery'`
 
@@ -2247,7 +2249,8 @@ Default value: `'recovery'`
 
 Data type: `Peadm::Recovery_opts`
 
-A hash of custom backup options, see the peadm::recovery_opts_default() function for the default values
+A hash of custom backup options. With `backup_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
+(everything on); the other backup types ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default()
 
 Default value: `{}`
 
@@ -2983,7 +2986,8 @@ Default value: `'recovery'`
 
 Data type: `Peadm::Recovery_opts`
 
-A hash of custom backup options, see the peadm::recovery_opts_default() function for the default values
+A hash of custom restore options. With `restore_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
+(everything on); the other restore types ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default()
 
 Default value: `{}`
 
