@@ -3,7 +3,7 @@
 # @param targets This should be the primary puppetserver for the puppet cluster
 # @param backup_type The `recovery`, `custom` and `migration` backup types are supported
 # @param backup A hash of custom backup options. With `backup_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
-#   (everything on); the other backup types ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default()
+#   (everything on); `recovery` and `migration` ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default()
 # @param output_directory The directory to place the backup in
 # @example 
 #   bolt plan run peadm::backup -t primary1.example.com
@@ -71,11 +71,36 @@ plan peadm::backup (
   $ca_database_backed = ($ca_backend == 'database')
 
   # The app databases (hac, patching, ...) that exist for this PE version come
-  # from peadm::pe_db_names, so a new PE database is picked up without a second
-  # list here. They live with the primary, like the orchestrator database. When
-  # the PE version is unknown there are none, as before. (PE-47071)
-  # The option key is the database name without the `pe-` prefix.
-  $app_databases = Hash(peadm::app_db_opts(getvar('cluster.pe_version')).map |$key| { [$key, $primary_target] })
+  # from peadm::app_db_opts (the option key is the database name without `pe-`),
+  # so a new PE database is picked up without a second list here. They live with
+  # the primary, like the orchestrator database. Only those selected and present
+  # on the primary are dumped: a failing pg_dump would abort the whole backup.
+  # (PE-47071)
+  $app_db_keys = peadm::app_db_opts(getvar('cluster.pe_version')).filter |$key| {
+    $recovery_opts[$key] == true
+  }
+
+  if $app_db_keys.empty {
+    $app_databases = {}
+    if $backup_type != 'recovery' and getvar('cluster.pe_version') =~ Undef {
+      out::message('Warning: the PE version is not known, so the app databases are not backed up')
+    }
+  } else {
+# lint:ignore:strict_indent
+    $databases_listing = run_command(@("CMD"/L), $primary_target).first['stdout']
+      su - pe-postgres -s /bin/bash -c "/opt/puppetlabs/server/bin/psql -lqt"
+      | CMD
+# lint:endignore
+    # one line per database: "name | owner | encoding | ..."
+    $existing_databases = $databases_listing.split(/\n/).map |$line| {
+      regsubst($line, /\|.*$/, '').strip
+    }
+    $app_db_missing = $app_db_keys.filter |$key| { !("pe-${key}" in $existing_databases) }
+    unless $app_db_missing.empty {
+      out::message("Warning: not backing up the app databases ${app_db_missing.join(', ')}: they do not exist on the primary")
+    }
+    $app_databases = Hash(($app_db_keys - $app_db_missing).map |$key| { [$key, $primary_target] })
+  }
 
   $backup_databases = ({
       'orchestrator' => $primary_target,

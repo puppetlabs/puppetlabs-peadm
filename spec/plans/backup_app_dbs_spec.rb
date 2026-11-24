@@ -10,6 +10,11 @@ describe 'peadm::backup' do
 
   let(:pe_version) { '2025.11.0' }
   let(:call_log) { [] }
+  # databases `psql -l` reports on the primary
+  let(:existing_dbs) do
+    ['pe-activity', 'pe-classifier', 'pe-orchestrator', 'pe-rbac', 'pe-inventory', 'pe-hac', 'pe-patching',
+     'pe-infra-assistant', 'pe-workflow', 'pe-code-manager', 'postgres', 'template1']
+  end
   let(:backup_dir) { '/tmp/pe-backup-1970-01-01T000000Z' }
 
   before(:each) do
@@ -24,7 +29,13 @@ describe 'peadm::backup' do
     allow_any_command.return do |targets:, command:, **|
       call_log << command
       # report a filesystem-backed CA so the pe-ca handling stays out of the way
-      stdout = command.include?('database-storage-service') ? 'filesystem' : ''
+      stdout = if command.include?('database-storage-service')
+                 'filesystem'
+               elsif command.include?('psql -lqt')
+                 existing_dbs.map { |db| " #{db.ljust(20)} | pe-postgres | UTF8 | en_US.UTF-8 |" }.join("\n") + "\n"
+               else
+                 ''
+               end
       Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'stdout' => stdout }) })
     end
   end
@@ -38,8 +49,7 @@ describe 'peadm::backup' do
 
     it 'dumps every app database that exists on PE 2025.11' do
       expect(run_plan('peadm::backup', params)).to be_ok
-      expect(dumped_databases).to include('pe-inventory', 'pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow')
-      expect(dumped_databases).not_to include('pe-code-manager')
+      expect(dumped_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb', 'pe-inventory', 'pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow'])
     end
 
     it 'dumps the app databases from the primary, as the owning pe-<name> user, into <name>/pe-<name>.dump.d' do
@@ -54,6 +64,24 @@ describe 'peadm::backup' do
       expect(run_plan('peadm::backup', params)).to be_ok
       expect(dumped_databases).to include('pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb')
       expect(call_log.find { |c| c.include?('dbname=pe-puppetdb') }).to include('host=postgres')
+    end
+
+    it 'looks for the app databases on the primary before dumping them' do
+      expect(run_plan('peadm::backup', params)).to be_ok
+      probe = call_log.find { |c| c.include?('psql -lqt') }
+      expect(probe).to include('pe-postgres')
+      expect(call_log.index(probe)).to be < call_log.index { |c| c.include?('pg_dump') }
+    end
+
+    context 'when an app database does not exist on the primary' do
+      let(:existing_dbs) { ['pe-activity', 'pe-orchestrator', 'pe-rbac', 'pe-hac', 'postgres'] }
+
+      it 'skips it with a warning instead of failing the backup' do
+        expect_out_message.with_params('Warning: not backing up the app databases inventory, patching, infra-assistant, workflow: they do not exist on the primary')
+        expect(run_plan('peadm::backup', params)).to be_ok
+        expect(dumped_databases).to include('pe-hac', 'pe-orchestrator', 'pe-puppetdb')
+        expect(dumped_databases).not_to include('pe-workflow', 'pe-patching', 'pe-infra-assistant', 'pe-inventory')
+      end
     end
 
     context 'on PE 2026.0' do
@@ -78,9 +106,11 @@ describe 'peadm::backup' do
     context 'when the PE version is not reported' do
       let(:pe_version) { nil }
 
-      it 'dumps only the original four databases' do
+      it 'dumps only the original four databases, saying why the app databases are left out' do
+        expect_out_message.with_params('Warning: the PE version is not known, so the app databases are not backed up')
         expect(run_plan('peadm::backup', params)).to be_ok
         expect(dumped_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb'])
+        expect(call_log.none? { |c| c.include?('psql -lqt') }).to be true
       end
     end
   end

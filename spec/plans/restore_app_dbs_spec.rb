@@ -56,8 +56,7 @@ describe 'peadm::restore' do
   context 'migration restore' do
     it 'restores every app database that is in the backup and exists for the version' do
       expect(run_plan('peadm::restore', migration_params)).to be_ok
-      expect(restored_databases).to include('pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow', 'pe-inventory')
-      expect(restored_databases).not_to include('pe-code-manager')
+      expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb', 'pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow', 'pe-inventory'])
     end
 
     it 'restores from <name>/pe-<name>.dump.d on the primary as the owning user, with pglogical cleanup' do
@@ -67,6 +66,24 @@ describe 'peadm::restore' do
       expect(restore).to include('user=pe-hac')
       expect(restore).to include("-Fd #{recovery_dir}/hac/pe-hac.dump.d")
       expect(call_log.any? { |c| c.include?("-d 'pe-hac'") && c.include?('DROP EXTENSION IF EXISTS pglogical CASCADE') }).to be true
+    end
+
+    it 'probes the backup for the dump of each selected app database, without failing on a missing one' do
+      expect(run_plan('peadm::restore', migration_params)).to be_ok
+      probe = call_log.find { |c| app_db_probe?(c) }
+      expect(probe).to include('(test -d /input/file/hac/pe-hac.dump.d && echo hac) || true')
+      expect(probe).to include('(test -d /input/file/workflow/pe-workflow.dump.d && echo workflow) || true')
+      expect(probe).not_to include('code-manager')
+    end
+
+    context 'when none of the app database dumps is in the backup' do
+      let(:dumps_in_backup) { [] }
+
+      it 'restores none of them and warns about all of them' do
+        expect_out_message.with_params('Warning: not restoring the app databases inventory, hac, patching, infra-assistant, workflow: their dumps are not in the backup')
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+        expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb'])
+      end
     end
 
     context 'when the backup has only some app database dumps (backups made before this fix)' do
@@ -133,7 +150,8 @@ describe 'peadm::restore' do
     context 'when the PE version is not reported' do
       let(:pe_version) { nil }
 
-      it 'restores only the original databases and does not probe the backup for app databases' do
+      it 'restores only the original databases and does not probe the backup for app databases, saying why' do
+        expect_out_message.with_params('Warning: the PE version is not known, so the app databases are not restored')
         expect(run_plan('peadm::restore', migration_params)).to be_ok
         expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb'])
         expect(call_log.none? { |c| app_db_probe?(c) }).to be true
@@ -154,6 +172,23 @@ describe 'peadm::restore' do
       probe = call_log.find { |c| app_db_probe?(c) }
       expect(probe).to include('workflow/pe-workflow.dump.d')
       expect(probe).not_to include('hac')
+    end
+  end
+
+  context 'custom restore with only some options given' do
+    it 'defaults the omitted options, including the app databases, to on' do
+      params = { 'targets' => 'primary', 'input_file' => '/input/file.tar.gz', 'restore_type' => 'custom', 'restore' => { 'hac' => false } }
+      expect(run_plan('peadm::restore', params)).to be_ok
+      expect(restored_databases).to include('pe-workflow', 'pe-patching', 'pe-orchestrator')
+      expect(restored_databases).not_to include('pe-hac')
+    end
+  end
+
+  context 'recovery-db restore' do
+    it 'restores only puppetdb' do
+      params = { 'targets' => 'primary', 'input_file' => '/input/file.tar.gz', 'restore_type' => 'recovery-db' }
+      expect(run_plan('peadm::restore', params)).to be_ok
+      expect(restored_databases).to eq(['pe-puppetdb'])
     end
   end
 

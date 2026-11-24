@@ -6,9 +6,9 @@
 # databases, so a database added there is backed up and restored without a
 # second list to keep in sync.
 #
-# The databases with their own handling are left out: `activity`, `orchestrator`
-# and `rbac` have their own recovery options, `classifier` goes through the
-# classification API, `ca` has its own option and its own handling, and
+# The databases with their own handling are left out: `activity`, `classifier`,
+# `orchestrator`, `rbac` and `ca` have their own recovery options (`classifier`
+# goes through the classification API and `ca` has its own handling), and
 # `puppetdb` is not in `peadm::pe_db_names`. The option name is the database
 # name without the `pe-` prefix, which is why some are hyphenated.
 #

@@ -12,6 +12,7 @@ describe 'peadm::app_db_opts' do
 
   it 'returns only inventory for PE versions older than 2023.8' do
     is_expected.to run.with_params('2021.7.9').and_return(['inventory'])
+    is_expected.to run.with_params('2023.7.9').and_return(['inventory'])
   end
 
   it 'adds hac on PE 2023.8' do

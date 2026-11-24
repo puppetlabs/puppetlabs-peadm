@@ -173,9 +173,9 @@ Backup and restore handle these databases generically: one `pg_dump` /
 databases, so a database added there is backed up and restored without a
 second list to keep in sync.
 
-The databases with their own handling are left out: `activity`, `orchestrator`
-and `rbac` have their own recovery options, `classifier` goes through the
-classification API, `ca` has its own option and its own handling, and
+The databases with their own handling are left out: `activity`, `classifier`,
+`orchestrator`, `rbac` and `ca` have their own recovery options (`classifier`
+goes through the classification API and `ca` has its own handling), and
 `puppetdb` is not in `peadm::pe_db_names`. The option name is the database
 name without the `pe-` prefix, which is why some are hyphenated.
 
@@ -187,9 +187,9 @@ Backup and restore handle these databases generically: one `pg_dump` /
 databases, so a database added there is backed up and restored without a
 second list to keep in sync.
 
-The databases with their own handling are left out: `activity`, `orchestrator`
-and `rbac` have their own recovery options, `classifier` goes through the
-classification API, `ca` has its own option and its own handling, and
+The databases with their own handling are left out: `activity`, `classifier`,
+`orchestrator`, `rbac` and `ca` have their own recovery options (`classifier`
+goes through the classification API and `ca` has its own handling), and
 `puppetdb` is not in `peadm::pe_db_names`. The option name is the database
 name without the `pe-` prefix, which is why some are hyphenated.
 
@@ -2250,7 +2250,7 @@ Default value: `'recovery'`
 Data type: `Peadm::Recovery_opts`
 
 A hash of custom backup options. With `backup_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
-(everything on); the other backup types ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default()
+(everything on); `recovery` and `migration` ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default()
 
 Default value: `{}`
 
@@ -2987,7 +2987,7 @@ Default value: `'recovery'`
 Data type: `Peadm::Recovery_opts`
 
 A hash of custom restore options. With `restore_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
-(everything on); the other restore types ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default()
+(everything on); `recovery` and `migration` ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default(), and `recovery-db` restores only puppetdb
 
 Default value: `{}`
 

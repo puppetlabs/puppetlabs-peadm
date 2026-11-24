@@ -3,7 +3,7 @@
 # @param targets This should be the primary puppetserver for the puppet cluster
 # @param restore_type Choose from `recovery`, `recovery-db`, `custom` and `migration`
 # @param restore A hash of custom restore options. With `restore_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
-#   (everything on); the other restore types ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default()
+#   (everything on); `recovery` and `migration` ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default(), and `recovery-db` restores only puppetdb
 # @param input_file The file containing the backup to restore from
 # @param console_password
 #   The console admin password of the primary the backup was taken from.
@@ -54,7 +54,9 @@ plan peadm::restore (
   # try to load the cluster configuration by running peadm::get_peadm_config, but allow for errors to happen
   $_cluster = run_task('peadm::get_peadm_config', $targets, { '_catch_errors' => true }).first.value
 
-  if $_cluster == undef or getvar('_cluster.params') == undef {
+  $cluster_from_backup = ($_cluster == undef or getvar('_cluster.params') == undef)
+
+  if $cluster_from_backup {
     # failed to get cluster config, load from backup
     out::message('Failed to get cluster configuration, loading from backup...')
     $result = download_file("${recovery_directory}/peadm/peadm_config.json", 'peadm_config.json', $targets).first.value
@@ -74,7 +76,8 @@ plan peadm::restore (
   # The PE version of the target. The cluster configuration loaded from the
   # backup describes the source cluster, so its version says nothing about
   # which databases the target has: treat the version as unknown in that case.
-  $target_pe_version = ($_cluster == undef or getvar('_cluster.params') == undef) ? {
+  # The app databases are then not restored, which is warned about below.
+  $target_pe_version = $cluster_from_backup ? {
     true    => undef,
     default => getvar('cluster.pe_version'),
   }
@@ -151,6 +154,9 @@ plan peadm::restore (
   # skipped when none are selected, because run_command needs a command.
   if $selected_app_dbs.empty {
     $app_dbs_in_backup = []
+    if $restore_type in ['migration', 'custom'] and $target_pe_version =~ Undef {
+      out::message('Warning: the PE version is not known, so the app databases are not restored')
+    }
   } else {
 # lint:ignore:strict_indent
     $app_db_probe = $selected_app_dbs.map |$key| {
