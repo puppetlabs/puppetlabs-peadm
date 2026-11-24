@@ -167,9 +167,34 @@ describe 'peadm::backup' do
       expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'custom', 'backup' => only_workflow })).to be_ok
     end
 
+    context 'on a known PE version that lacks the app database that was asked for' do
+      let(:pe_version) { '2023.7.0' }
+
+      it 'does not claim the version is unknown' do
+        only_workflow = { 'activity' => false, 'ca' => false, 'classifier' => false, 'code' => false, 'config' => false,
+                          'orchestrator' => false, 'puppetdb' => false, 'rbac' => false, 'code-manager' => false, 'hac' => false,
+                          'infra-assistant' => false, 'inventory' => false, 'patching' => false, 'workflow' => true }
+        expect_out_message.with_params(unknown_version).not_be_called
+        expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'custom', 'backup' => only_workflow })).to be_ok
+      end
+    end
+
     it 'does not warn a recovery backup, which leaves the app databases to puppet-backup' do
       expect_out_message.with_params(unknown_version).not_be_called
       expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'recovery' })).to be_ok
+    end
+  end
+
+  context 'custom backup that selects an app database while another, unselected one is missing' do
+    let(:existing_dbs) { ['pe-activity', 'pe-orchestrator', 'pe-rbac', 'pe-hac', 'postgres'] }
+
+    it 'only reports on the selected databases' do
+      only_hac = { 'activity' => false, 'ca' => false, 'classifier' => false, 'code' => false, 'config' => false,
+                   'orchestrator' => false, 'puppetdb' => false, 'rbac' => false, 'code-manager' => false, 'hac' => true,
+                   'infra-assistant' => false, 'inventory' => false, 'patching' => false, 'workflow' => false }
+      expect_out_message.with_params('Warning: not backing up the app databases workflow: they do not exist on the primary').not_be_called
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'custom', 'backup' => only_hac })).to be_ok
+      expect(dumped_databases).to eq(['pe-hac'])
     end
   end
 

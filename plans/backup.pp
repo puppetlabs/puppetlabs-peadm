@@ -85,7 +85,7 @@ plan peadm::backup (
   if $app_db_keys.empty {
     $app_databases = {}
     $app_dbs_requested = peadm::app_db_opts('9999.0.0').any |$key| { $recovery_opts[$key] == true }
-    if $backup_type != 'recovery' and $app_dbs_requested and getvar('cluster.pe_version') =~ Undef {
+    if $app_dbs_requested and getvar('cluster.pe_version') =~ Undef {
       out::message('Warning: the PE version is not known, so the app databases are not backed up')
     }
   } else {

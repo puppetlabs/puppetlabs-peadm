@@ -73,15 +73,6 @@ plan peadm::restore (
     fail_plan($error)
   }
 
-  # The PE version of the target. The cluster configuration loaded from the
-  # backup describes the source cluster, so its version says nothing about
-  # which databases the target has: treat the version as unknown in that case.
-  # The app databases are then not restored, which is warned about below.
-  $target_pe_version = $cluster_from_backup ? {
-    true    => undef,
-    default => getvar('cluster.pe_version'),
-  }
-
   $arch = peadm::assert_supported_architecture(
     getvar('cluster.params.primary_host'),
     getvar('cluster.params.replica_host'),
@@ -100,6 +91,23 @@ plan peadm::restore (
   $primary_target   = peadm::get_targets(getvar('cluster.params.primary_host'), 1)
   $replica_target   = peadm::get_targets(getvar('cluster.params.replica_host'), 1)
   $compiler_targets = peadm::get_targets(getvar('cluster.params.compiler_hosts'))
+
+  # The PE version of the target, which decides which app databases it has. The
+  # cluster configuration read from the target has it. A cluster configuration
+  # loaded from the backup describes the source cluster, so its version is not
+  # used: read the target's own version instead (the file peadm::get_peadm_config
+  # reads). Only the restore types that handle app databases need it.
+  if $cluster_from_backup and $restore_type in ['migration', 'custom'] {
+    $target_pe_build = run_command('cat /opt/puppetlabs/server/pe_build 2>/dev/null || true', $primary_target).first['stdout'].strip
+    $target_pe_version = $target_pe_build ? {
+      ''      => undef,
+      default => $target_pe_build,
+    }
+  } elsif $cluster_from_backup {
+    $target_pe_version = undef
+  } else {
+    $target_pe_version = getvar('cluster.pe_version')
+  }
 
   # Determine the array of targets to which the PuppetDB PostgreSQL database
   # should be restored to. This could be as simple as just the primary server,
@@ -159,8 +167,8 @@ plan peadm::restore (
   if $selected_app_dbs.empty {
     $app_dbs_to_restore = []
     $app_dbs_requested = peadm::app_db_opts('9999.0.0').any |$key| { $recovery_opts[$key] == true }
-    if $restore_type in ['migration', 'custom'] and $app_dbs_requested and $target_pe_version =~ Undef {
-      out::message('Warning: could not determine the target PE version, so the app databases are not restored')
+    if $app_dbs_requested and $target_pe_version =~ Undef {
+      out::message('Warning: the PE version of the target is unknown (its cluster configuration and /opt/puppetlabs/server/pe_build could not be read), so the app databases are not restored')
     }
   } else {
 # lint:ignore:strict_indent

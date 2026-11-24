@@ -8,9 +8,15 @@ describe 'peadm::restore' do
   include BoltSpec::Plans
 
   let(:pe_version) { '2025.11.0' }
+  let(:unknown_version) do
+    'Warning: the PE version of the target is unknown (its cluster configuration and ' \
+      '/opt/puppetlabs/server/pe_build could not be read), so the app databases are not restored'
+  end
   # option keys of the app databases whose dump is present in the backup
   let(:dumps_in_backup) { ['hac', 'patching', 'infra-assistant', 'workflow', 'inventory', 'code-manager'] }
   let(:call_log) { [] }
+  # contents of /opt/puppetlabs/server/pe_build on the target
+  let(:target_pe_build) { '' }
   # databases `psql -l` reports on the target
   let(:existing_dbs) do
     ['pe-activity', 'pe-classifier', 'pe-orchestrator', 'pe-rbac', 'pe-inventory', 'pe-hac', 'pe-patching',
@@ -39,6 +45,8 @@ describe 'peadm::restore' do
       # pe-ca restore is out of scope here: no pe-ca dump, so report 'skip'
       stdout = if command.include?('pe-ca.dump.d')
                  'skip'
+               elsif command.include?('/opt/puppetlabs/server/pe_build')
+                 target_pe_build
                elsif command.include?('psql -lqt')
                  existing_dbs.map { |db| " #{db.ljust(20)} | pe-postgres | UTF8 |" }.join("\n") + "\n"
                elsif app_db_probe?(command)
@@ -161,7 +169,7 @@ describe 'peadm::restore' do
           allow_download("#{recovery_dir}/peadm/peadm_config.json").return do |targets, _source, _destination, _params|
             Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'path' => file.path }) })
           end
-          expect_out_message.with_params('Warning: could not determine the target PE version, so the app databases are not restored')
+          expect_out_message.with_params(unknown_version)
           expect(run_plan('peadm::restore', migration_params)).to be_ok
         end
         expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb'])
@@ -169,11 +177,33 @@ describe 'peadm::restore' do
       end
     end
 
+    context 'when the cluster configuration is loaded from the backup but the target reports its version' do
+      let(:target_pe_build) { "2025.11.0\n" }
+
+      it 'restores the app databases of the target version, not of the backup' do
+        allow_task('peadm::get_peadm_config').always_return({})
+        Tempfile.create(['peadm_config', '.json']) do |file|
+          file.write({ 'params' => { 'primary_host' => 'primary', 'primary_postgresql_host' => 'postgres' }, 'pe_version' => '2026.0.0' }.to_json)
+          file.flush
+          allow_download("#{recovery_dir}/peadm/peadm_config.json").return do |targets, _source, _destination, _params|
+            Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'path' => file.path }) })
+          end
+          expect(run_plan('peadm::restore', migration_params)).to be_ok
+        end
+        expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb', 'pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow', 'pe-inventory'])
+      end
+
+      it 'does not read the target version when the cluster configuration was read' do
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+        expect(call_log.none? { |c| c.include?('/opt/puppetlabs/server/pe_build') }).to be true
+      end
+    end
+
     context 'when the PE version is not reported' do
       let(:pe_version) { nil }
 
       it 'restores only the original databases and does not probe the backup for app databases, saying why' do
-        expect_out_message.with_params('Warning: could not determine the target PE version, so the app databases are not restored')
+        expect_out_message.with_params(unknown_version)
         expect(run_plan('peadm::restore', migration_params)).to be_ok
         expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb'])
         expect(call_log.none? { |c| app_db_probe?(c) }).to be true
@@ -215,7 +245,6 @@ describe 'peadm::restore' do
 
   context 'when the PE version is not reported' do
     let(:pe_version) { nil }
-    let(:unknown_version) { 'Warning: could not determine the target PE version, so the app databases are not restored' }
     let(:none_but_orchestrator) do
       { 'activity' => false, 'ca' => false, 'classifier' => false, 'code' => false, 'config' => false,
         'orchestrator' => true, 'puppetdb' => false, 'rbac' => false, 'code-manager' => false, 'hac' => false,
@@ -233,6 +262,17 @@ describe 'peadm::restore' do
       expect_out_message.with_params(unknown_version)
       params = { 'targets' => 'primary', 'input_file' => '/input/file.tar.gz', 'restore_type' => 'custom', 'restore' => only_workflow }
       expect(run_plan('peadm::restore', params)).to be_ok
+    end
+
+    context 'on a known PE version that lacks the app database that was asked for' do
+      let(:pe_version) { '2023.7.0' }
+
+      it 'does not claim the version is unknown' do
+        expect_out_message.with_params(unknown_version).not_be_called
+        params = { 'targets' => 'primary', 'input_file' => '/input/file.tar.gz', 'restore_type' => 'custom',
+                   'restore' => none_but_orchestrator.merge('workflow' => true) }
+        expect(run_plan('peadm::restore', params)).to be_ok
+      end
     end
 
     it 'does not warn a custom restore that turned every app database off' do
