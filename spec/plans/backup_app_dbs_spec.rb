@@ -1,0 +1,121 @@
+# frozen_string_literal: true
+
+require 'spec_helper'
+
+# PE-47071: migration and custom backups must dump every app database that
+# exists for the PE version (derived from peadm::pe_db_names), not only the
+# four that used to be hard-coded.
+describe 'peadm::backup' do
+  include BoltSpec::Plans
+
+  let(:pe_version) { '2025.11.0' }
+  let(:call_log) { [] }
+  let(:backup_dir) { '/tmp/pe-backup-1970-01-01T000000Z' }
+
+  before(:each) do
+    allow(Puppet::Pops::Time::Timestamp).to receive(:now).and_return(Puppet::Pops::Time::Timestamp.new(0))
+    allow_apply
+    allow_out_message
+    params = { 'primary_host' => 'primary', 'primary_postgresql_host' => 'postgres' }
+    config = { 'params' => params }
+    config['pe_version'] = pe_version if pe_version
+    allow_task('peadm::get_peadm_config').always_return(config)
+    allow_task('peadm::backup_classification')
+    allow_any_command.return do |targets:, command:, **|
+      call_log << command
+      # report a filesystem-backed CA so the pe-ca handling stays out of the way
+      stdout = command.include?('database-storage-service') ? 'filesystem' : ''
+      Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'stdout' => stdout }) })
+    end
+  end
+
+  def dumped_databases
+    call_log.grep(%r{pg_dump}).map { |c| c[%r{dbname=(pe-[a-z-]+)}, 1] }
+  end
+
+  context 'migration backup' do
+    let(:params) { { 'targets' => 'primary', 'backup_type' => 'migration' } }
+
+    it 'dumps every app database that exists on PE 2025.11' do
+      expect(run_plan('peadm::backup', params)).to be_ok
+      expect(dumped_databases).to include('pe-inventory', 'pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow')
+      expect(dumped_databases).not_to include('pe-code-manager')
+    end
+
+    it 'dumps the app databases from the primary, as the owning pe-<name> user, into <name>/pe-<name>.dump.d' do
+      expect(run_plan('peadm::backup', params)).to be_ok
+      dump = call_log.find { |c| c.include?('dbname=pe-hac') }
+      expect(dump).to include("-f #{backup_dir}/hac/pe-hac.dump.d")
+      expect(dump).to include('host=primary')
+      expect(dump).to include('user=pe-hac')
+    end
+
+    it 'keeps the original four databases (puppetdb on its own host)' do
+      expect(run_plan('peadm::backup', params)).to be_ok
+      expect(dumped_databases).to include('pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb')
+      expect(call_log.find { |c| c.include?('dbname=pe-puppetdb') }).to include('host=postgres')
+    end
+
+    context 'on PE 2026.0' do
+      let(:pe_version) { '2026.0.0' }
+
+      it 'also dumps pe-code-manager' do
+        expect(run_plan('peadm::backup', params)).to be_ok
+        expect(dumped_databases).to include('pe-code-manager', 'pe-hac')
+      end
+    end
+
+    context 'on PE 2023.8 (before patching, infra-assistant, workflow and the CA database)' do
+      let(:pe_version) { '2023.8.0' }
+
+      it 'dumps only the databases that version has' do
+        expect(run_plan('peadm::backup', params)).to be_ok
+        expect(dumped_databases).to include('pe-hac', 'pe-inventory')
+        expect(dumped_databases).not_to include('pe-patching', 'pe-infra-assistant', 'pe-workflow', 'pe-ca', 'pe-code-manager')
+      end
+    end
+
+    context 'when the PE version is not reported' do
+      let(:pe_version) { nil }
+
+      it 'dumps only the original four databases' do
+        expect(run_plan('peadm::backup', params)).to be_ok
+        expect(dumped_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb'])
+      end
+    end
+  end
+
+  context 'custom backup' do
+    let(:none) do
+      { 'activity' => false, 'ca' => false, 'classifier' => false, 'code' => false, 'config' => false,
+        'orchestrator' => false, 'puppetdb' => false, 'rbac' => false,
+        'code-manager' => false, 'hac' => false, 'infra-assistant' => false, 'inventory' => false,
+        'patching' => false, 'workflow' => false }
+    end
+
+    it 'dumps an app database only when its option is selected' do
+      params = { 'targets' => 'primary', 'backup_type' => 'custom', 'backup' => none.merge('hac' => true, 'workflow' => true) }
+      expect(run_plan('peadm::backup', params)).to be_ok
+      expect(dumped_databases).to match_array(['pe-hac', 'pe-workflow'])
+    end
+
+    it 'dumps all app databases for the version when nothing is deselected' do
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'custom' })).to be_ok
+      expect(dumped_databases).to include('pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow', 'pe-inventory')
+    end
+
+    it 'can leave an app database out' do
+      params = { 'targets' => 'primary', 'backup_type' => 'custom', 'backup' => { 'hac' => false } }
+      expect(run_plan('peadm::backup', params)).to be_ok
+      expect(dumped_databases).not_to include('pe-hac')
+      expect(dumped_databases).to include('pe-workflow')
+    end
+  end
+
+  context 'recovery backup' do
+    it 'leaves the app databases to puppet-backup (config scope)' do
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'recovery' })).to be_ok
+      expect(dumped_databases).to eq(['pe-puppetdb'])
+    end
+  end
+end

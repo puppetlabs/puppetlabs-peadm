@@ -130,12 +130,34 @@ plan peadm::restore (
     $ca_restore_check = 'skip'
   }
 
-  $restore_databases = {
-    'orchestrator' => [$primary_target],
-    'activity'     => [$primary_target],
-    'rbac'         => [$primary_target],
-    'puppetdb'     => $puppetdb_postgresql_targets,
-  }.filter |$key,$_| {
+  # The app databases (hac, patching, ...) that exist for the PE version of this
+  # cluster and were selected come from peadm::pe_db_names. Backups made before
+  # they were backed up (PE-47071) have no dump for them, so only restore the
+  # ones whose dump is in the backup. When the PE version is unknown there are
+  # none, as before.
+  $selected_app_dbs = peadm::app_db_opts(getvar('cluster.pe_version')).filter |$key| {
+    $recovery_opts[$key] == true
+  }
+
+  if $selected_app_dbs.empty {
+    $app_dbs_in_backup = []
+  } else {
+# lint:ignore:strict_indent
+    $app_db_probe = $selected_app_dbs.map |$key| {
+      "(test -d ${shellquote($recovery_directory)}/${key}/pe-${key}.dump.d && echo ${key}) || true"
+    }.join('; ')
+    $app_dbs_in_backup = run_command($app_db_probe, $primary_target).first['stdout'].split(/\s+/).filter |$key| {
+      $key in $selected_app_dbs
+    }
+# lint:endignore
+  }
+
+  $restore_databases = ({
+      'orchestrator' => [$primary_target],
+      'activity'     => [$primary_target],
+      'rbac'         => [$primary_target],
+      'puppetdb'     => $puppetdb_postgresql_targets,
+  } + Hash($app_dbs_in_backup.map |$key| { [$key, [$primary_target]] })).filter |$key,$_| {
     $recovery_opts[$key] == true
   }
 

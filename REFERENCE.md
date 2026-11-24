@@ -16,6 +16,7 @@
 
 ### Functions
 
+* [`peadm::app_db_opts`](#peadm--app_db_opts): Recovery option names of the app databases that exist for a PE version
 * [`peadm::assert_supported_architecture`](#peadm--assert_supported_architecture): Assert that the architecture given is a supported one
 * [`peadm::assert_supported_bolt_version`](#peadm--assert_supported_bolt_version): Assert that the Bolt executable running PEAdm is a supported version
 * [`peadm::assert_supported_pe_version`](#peadm--assert_supported_pe_version): Assert that the PE version given is supported by PEAdm
@@ -161,6 +162,42 @@ fails the plan before anything has been changed.
 * `peadm::util::update_db_setting`: Make updates to PuppetDB database settings
 
 ## Functions
+
+### <a name="peadm--app_db_opts"></a>`peadm::app_db_opts`
+
+Type: Puppet Language
+
+Backup and restore handle these databases generically: one `pg_dump` /
+`pg_restore` per database, named `pe-<option>`. The list is derived from
+`peadm::pe_db_names`, the version-gated single source of truth for the PE
+databases, so a database added there is backed up and restored without a
+second list to keep in sync.
+
+The databases with their own handling are left out: `activity`, `orchestrator`
+and `rbac` are always backed up and restored through their own recovery
+options, `classifier` goes through the classification API, `ca` has its
+own option and `puppetdb` is not in `peadm::pe_db_names`.
+
+#### `peadm::app_db_opts(Optional[String] $pe_ver = undef)`
+
+Backup and restore handle these databases generically: one `pg_dump` /
+`pg_restore` per database, named `pe-<option>`. The list is derived from
+`peadm::pe_db_names`, the version-gated single source of truth for the PE
+databases, so a database added there is backed up and restored without a
+second list to keep in sync.
+
+The databases with their own handling are left out: `activity`, `orchestrator`
+and `rbac` are always backed up and restored through their own recovery
+options, `classifier` goes through the classification API, `ca` has its
+own option and `puppetdb` is not in `peadm::pe_db_names`.
+
+Returns: `Array[String]` The recovery option names, e.g. `['inventory', 'hac', 'patching']`. Empty when the version is unknown.
+
+##### `pe_ver`
+
+Data type: `Optional[String]`
+
+The PE version of the cluster, or undef when it is unknown
 
 ### <a name="peadm--assert_supported_architecture"></a>`peadm::assert_supported_architecture`
 
@@ -1221,14 +1258,20 @@ Alias of
 
 ```puppet
 Struct[{
-    'activity'     => Optional[Boolean],
-    'ca'           => Optional[Boolean],
-    'classifier'   => Optional[Boolean],
-    'code'         => Optional[Boolean],
-    'config'       => Optional[Boolean],
-    'orchestrator' => Optional[Boolean],
-    'puppetdb'     => Optional[Boolean],
-    'rbac'         => Optional[Boolean],
+    'activity'        => Optional[Boolean],
+    'ca'              => Optional[Boolean],
+    'classifier'      => Optional[Boolean],
+    'code'            => Optional[Boolean],
+    'code-manager'    => Optional[Boolean],
+    'config'          => Optional[Boolean],
+    'hac'             => Optional[Boolean],
+    'infra-assistant' => Optional[Boolean],
+    'inventory'       => Optional[Boolean],
+    'orchestrator'    => Optional[Boolean],
+    'patching'        => Optional[Boolean],
+    'puppetdb'        => Optional[Boolean],
+    'rbac'            => Optional[Boolean],
+    'workflow'        => Optional[Boolean],
 }]
 ```
 

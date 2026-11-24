@@ -69,12 +69,18 @@ plan peadm::backup (
   }
   $ca_database_backed = ($ca_backend == 'database')
 
-  $backup_databases = {
-    'orchestrator' => $primary_target,
-    'activity'     => $primary_target,
-    'rbac'         => $primary_target,
-    'puppetdb'     => $puppetdb_postgresql_target,
-  }.filter |$key,$_| {
+  # The app databases (hac, patching, ...) that exist for this PE version come
+  # from peadm::pe_db_names, so a new PE database is picked up without a second
+  # list here. They live with the primary, like the orchestrator database. When
+  # the PE version is unknown there are none, as before. (PE-47071)
+  $app_databases = Hash(peadm::app_db_opts(getvar('cluster.pe_version')).map |$key| { [$key, $primary_target] })
+
+  $backup_databases = ({
+      'orchestrator' => $primary_target,
+      'activity'     => $primary_target,
+      'rbac'         => $primary_target,
+      'puppetdb'     => $puppetdb_postgresql_target,
+  } + $app_databases).filter |$key,$_| {
     $recovery_opts[$key] == true
   } + ($ca_database_backed ? {
     true    => { 'ca' => $primary_target },

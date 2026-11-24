@@ -1,0 +1,34 @@
+# @summary Recovery option names of the app databases that exist for a PE version
+#
+# Backup and restore handle these databases generically: one `pg_dump` /
+# `pg_restore` per database, named `pe-<option>`. The list is derived from
+# `peadm::pe_db_names`, the version-gated single source of truth for the PE
+# databases, so a database added there is backed up and restored without a
+# second list to keep in sync.
+#
+# The databases with their own handling are left out: `activity`, `orchestrator`
+# and `rbac` are always backed up and restored through their own recovery
+# options, `classifier` goes through the classification API, `ca` has its
+# own option and `puppetdb` is not in `peadm::pe_db_names`.
+#
+# @param pe_ver The PE version of the cluster, or undef when it is unknown
+# @return The recovery option names, e.g. `['inventory', 'hac', 'patching']`. Empty when the version is unknown.
+function peadm::app_db_opts (
+  Optional[String] $pe_ver = undef,
+) >> Array[String] {
+  if $pe_ver =~ Undef {
+    return([])
+  }
+
+  $handled_elsewhere = [
+    'pe-activity',
+    'pe-classifier',
+    'pe-orchestrator',
+    'pe-rbac',
+    'pe-ca',
+  ]
+
+  (peadm::pe_db_names($pe_ver) - $handled_elsewhere).map |$db| {
+    regsubst($db, /^pe-/, '')
+  }
+}
