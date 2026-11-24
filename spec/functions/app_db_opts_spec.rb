@@ -12,6 +12,9 @@ describe 'peadm::app_db_opts' do
 
   it 'returns only inventory for PE versions older than 2023.8' do
     is_expected.to run.with_params('2021.7.9').and_return(['inventory'])
+  end
+
+  it 'returns only inventory just before hac was added' do
     is_expected.to run.with_params('2023.7.9').and_return(['inventory'])
   end
 
@@ -35,7 +38,35 @@ describe 'peadm::app_db_opts' do
     is_expected.to run.with_params('2025.11.0').and_return(['inventory', 'hac', 'patching', 'infra-assistant', 'workflow'])
   end
 
+  # the plans use a far-future version to mean "every app database option"
+  it 'returns every app database for a far-future version' do
+    is_expected.to run.with_params('9999.0.0').and_return(['inventory', 'hac', 'patching', 'infra-assistant', 'workflow', 'code-manager'])
+  end
+
   it 'adds code-manager on PE 2026.0' do
     is_expected.to run.with_params('2026.0.0').and_return(['inventory', 'hac', 'patching', 'infra-assistant', 'workflow', 'code-manager'])
+  end
+
+  # A database added to peadm::pe_db_names needs an option of the same name, or
+  # backup and restore skip it silently. This fails until the option exists in
+  # the type and in the three default option functions.
+  context 'every option it can return' do
+    it 'is not empty' do
+      expect(newest_options).not_to be_empty
+    end
+
+    let(:newest_options) { subject.execute('9999.0.0') }
+
+    ['functions/recovery_opts_all.pp', 'functions/recovery_opts_default.pp', 'functions/migration_opts_default.pp'].each do |file|
+      it "is a key in #{file}" do
+        source = File.read(File.expand_path("../../#{file}", __dir__))
+        newest_options.each { |option| expect(source).to include("'#{option}'") }
+      end
+    end
+
+    it 'is a key of the Peadm::Recovery_opts type' do
+      type_source = File.read(File.expand_path('../../types/recovery_opts.pp', __dir__))
+      newest_options.each { |option| expect(type_source).to include("'#{option}'") }
+    end
   end
 end

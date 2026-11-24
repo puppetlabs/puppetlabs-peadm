@@ -71,10 +71,12 @@ plan peadm::backup (
   $ca_database_backed = ($ca_backend == 'database')
 
   # The app databases (hac, patching, ...) that exist for this PE version come
-  # from peadm::app_db_opts (the option key is the database name without `pe-`),
-  # so a new PE database is picked up without a second list here. They live with
-  # the primary, like the orchestrator database. Only those selected and present
-  # on the primary are dumped: a failing pg_dump would abort the whole backup.
+  # from peadm::app_db_opts (the option key is the database name without `pe-`).
+  # They live with the primary, like the orchestrator database. Only those
+  # selected and present on the primary are dumped: a failing pg_dump would abort
+  # the whole backup. When the PE version is unknown there are none. That is
+  # warned about when app databases were asked for: peadm::app_db_opts('9999.0.0')
+  # lists every app database option, as the newest version has all of them.
   # (PE-47071)
   $app_db_keys = peadm::app_db_opts(getvar('cluster.pe_version')).filter |$key| {
     $recovery_opts[$key] == true
@@ -82,12 +84,13 @@ plan peadm::backup (
 
   if $app_db_keys.empty {
     $app_databases = {}
-    if $backup_type != 'recovery' and getvar('cluster.pe_version') =~ Undef {
+    $app_dbs_requested = peadm::app_db_opts('9999.0.0').any |$key| { $recovery_opts[$key] == true }
+    if $backup_type != 'recovery' and $app_dbs_requested and getvar('cluster.pe_version') =~ Undef {
       out::message('Warning: the PE version is not known, so the app databases are not backed up')
     }
   } else {
 # lint:ignore:strict_indent
-    $databases_listing = run_command(@("CMD"/L), $primary_target).first['stdout']
+    $databases_listing = run_command(@("CMD"/L), $targets).first['stdout']
       su - pe-postgres -s /bin/bash -c "/opt/puppetlabs/server/bin/psql -lqt"
       | CMD
 # lint:endignore

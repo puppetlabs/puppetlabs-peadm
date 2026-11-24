@@ -10,6 +10,7 @@ describe 'peadm::backup' do
 
   let(:pe_version) { '2025.11.0' }
   let(:call_log) { [] }
+  let(:command_targets) { {} }
   # databases `psql -l` reports on the primary
   let(:existing_dbs) do
     ['pe-activity', 'pe-classifier', 'pe-orchestrator', 'pe-rbac', 'pe-inventory', 'pe-hac', 'pe-patching',
@@ -21,13 +22,14 @@ describe 'peadm::backup' do
     allow(Puppet::Pops::Time::Timestamp).to receive(:now).and_return(Puppet::Pops::Time::Timestamp.new(0))
     allow_apply
     allow_out_message
-    params = { 'primary_host' => 'primary', 'primary_postgresql_host' => 'postgres' }
+    params = { 'primary_host' => 'primary.example.com', 'primary_postgresql_host' => 'postgres' }
     config = { 'params' => params }
     config['pe_version'] = pe_version if pe_version
     allow_task('peadm::get_peadm_config').always_return(config)
     allow_task('peadm::backup_classification')
     allow_any_command.return do |targets:, command:, **|
       call_log << command
+      command_targets[command] = targets.map(&:name)
       # report a filesystem-backed CA so the pe-ca handling stays out of the way
       stdout = if command.include?('database-storage-service')
                  'filesystem'
@@ -70,6 +72,8 @@ describe 'peadm::backup' do
       expect(run_plan('peadm::backup', params)).to be_ok
       probe = call_log.find { |c| c.include?('psql -lqt') }
       expect(probe).to include('pe-postgres')
+      # like every other command in the plan, it runs on the plan's target, not on the primary's certname
+      expect(command_targets[probe]).to eq(['primary'])
       expect(call_log.index(probe)).to be < call_log.index { |c| c.include?('pg_dump') }
     end
 
@@ -131,7 +135,7 @@ describe 'peadm::backup' do
 
     it 'dumps all app databases for the version when nothing is deselected' do
       expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'custom' })).to be_ok
-      expect(dumped_databases).to include('pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow', 'pe-inventory')
+      expect(dumped_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb', 'pe-inventory', 'pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow'])
     end
 
     it 'can leave an app database out' do
@@ -139,6 +143,33 @@ describe 'peadm::backup' do
       expect(run_plan('peadm::backup', params)).to be_ok
       expect(dumped_databases).not_to include('pe-hac')
       expect(dumped_databases).to include('pe-workflow')
+    end
+  end
+
+  # The "version not known" warning is only about app databases that were asked for
+  context 'when the PE version is not reported' do
+    let(:pe_version) { nil }
+    let(:unknown_version) { 'Warning: the PE version is not known, so the app databases are not backed up' }
+
+    it 'does not warn a custom backup that turned every app database off' do
+      none = { 'activity' => true, 'ca' => false, 'classifier' => false, 'code' => false, 'config' => false,
+               'orchestrator' => false, 'puppetdb' => false, 'rbac' => false, 'code-manager' => false, 'hac' => false,
+               'infra-assistant' => false, 'inventory' => false, 'patching' => false, 'workflow' => false }
+      expect_out_message.with_params(unknown_version).not_be_called
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'custom', 'backup' => none })).to be_ok
+    end
+
+    it 'warns a custom backup that asks only for an app database other than inventory' do
+      only_workflow = { 'activity' => false, 'ca' => false, 'classifier' => false, 'code' => false, 'config' => false,
+                        'orchestrator' => false, 'puppetdb' => false, 'rbac' => false, 'code-manager' => false, 'hac' => false,
+                        'infra-assistant' => false, 'inventory' => false, 'patching' => false, 'workflow' => true }
+      expect_out_message.with_params(unknown_version)
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'custom', 'backup' => only_workflow })).to be_ok
+    end
+
+    it 'does not warn a recovery backup, which leaves the app databases to puppet-backup' do
+      expect_out_message.with_params(unknown_version).not_be_called
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'recovery' })).to be_ok
     end
   end
 

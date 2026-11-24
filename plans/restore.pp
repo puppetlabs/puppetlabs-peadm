@@ -144,33 +144,51 @@ plan peadm::restore (
 
   # The app databases (hac, patching, ...) that exist for the PE version of the
   # target and are selected in recovery_opts (names from peadm::app_db_opts).
-  # When the PE version is unknown there are none, as before.
+  # When the target's PE version is unknown there are none. That is warned about
+  # when app databases were asked for: peadm::app_db_opts('9999.0.0') lists every
+  # app database option, as the newest version has all of them.
   $selected_app_dbs = peadm::app_db_opts($target_pe_version).filter |$key| {
     $recovery_opts[$key] == true
   }
 
-  # Backups made before app databases were backed up (PE-47071) have no dump
-  # for them, so only restore the ones whose dump is in the backup. The probe is
-  # skipped when none are selected, because run_command needs a command.
+  # Only restore an app database whose dump is in the backup (backups made
+  # before PE-47071 have none) and which exists on the target. Both are checked
+  # here, before any service is stopped, because the restore loop below drops
+  # schemas and fails on a missing database. The checks are skipped when none are
+  # selected, because run_command needs a command.
   if $selected_app_dbs.empty {
-    $app_dbs_in_backup = []
-    if $restore_type in ['migration', 'custom'] and $target_pe_version =~ Undef {
-      out::message('Warning: the PE version is not known, so the app databases are not restored')
+    $app_dbs_to_restore = []
+    $app_dbs_requested = peadm::app_db_opts('9999.0.0').any |$key| { $recovery_opts[$key] == true }
+    if $restore_type in ['migration', 'custom'] and $app_dbs_requested and $target_pe_version =~ Undef {
+      out::message('Warning: could not determine the target PE version, so the app databases are not restored')
     }
   } else {
 # lint:ignore:strict_indent
     $app_db_probe = $selected_app_dbs.map |$key| {
       "(test -d ${shellquote($recovery_directory)}/${key}/pe-${key}.dump.d && echo ${key}) || true"
     }.join('; ')
-    # split() of empty output gives an empty string, which the filter drops
+    # tokens that are not a selected key (such as an empty one) are dropped
     $app_dbs_in_backup = run_command($app_db_probe, $primary_target).first['stdout'].split(/\s+/).filter |$key| {
       $key in $selected_app_dbs
     }
-# lint:endignore
     $app_dbs_not_in_backup = $selected_app_dbs - $app_dbs_in_backup
     unless $app_dbs_not_in_backup.empty {
       out::message("Warning: not restoring the app databases ${app_dbs_not_in_backup.join(', ')}: their dumps are not in the backup")
     }
+
+    $target_databases_listing = run_command(@("CMD"/L), $primary_target).first['stdout']
+      su - pe-postgres -s /bin/bash -c "/opt/puppetlabs/server/bin/psql -lqt"
+      | CMD
+# lint:endignore
+    # one line per database: "name | owner | encoding | ..."
+    $target_databases = $target_databases_listing.split(/\n/).map |$line| {
+      regsubst($line, /\|.*$/, '').strip
+    }
+    $app_dbs_not_on_target = $app_dbs_in_backup.filter |$key| { !("pe-${key}" in $target_databases) }
+    unless $app_dbs_not_on_target.empty {
+      out::message("Warning: not restoring the app databases ${app_dbs_not_on_target.join(', ')}: they do not exist on the target")
+    }
+    $app_dbs_to_restore = $app_dbs_in_backup - $app_dbs_not_on_target
   }
 
   $restore_databases = ({
@@ -178,7 +196,7 @@ plan peadm::restore (
       'activity'     => [$primary_target],
       'rbac'         => [$primary_target],
       'puppetdb'     => $puppetdb_postgresql_targets,
-  } + Hash($app_dbs_in_backup.map |$key| { [$key, [$primary_target]] })).filter |$key,$_| {
+  } + Hash($app_dbs_to_restore.map |$key| { [$key, [$primary_target]] })).filter |$key,$_| {
     $recovery_opts[$key] == true
   }
 

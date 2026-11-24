@@ -2,9 +2,11 @@
 #
 # Backup and restore handle these databases generically: one `pg_dump` /
 # `pg_restore` per database, named `pe-<option>`. The list is derived from
-# `peadm::pe_db_names`, the version-gated single source of truth for the PE
-# databases, so a database added there is backed up and restored without a
-# second list to keep in sync.
+# `peadm::pe_db_names`, the version-gated source of truth for the PE databases,
+# so there is no second list of databases to keep in sync. A database added
+# there still needs an option of the same name in `Peadm::Recovery_opts` and in
+# the `peadm::recovery_opts_*` and `peadm::migration_opts_default` functions,
+# which the spec for this function checks.
 #
 # The databases with their own handling are left out: `activity`, `classifier`,
 # `orchestrator`, `rbac` and `ca` have their own recovery options (`classifier`
