@@ -9,8 +9,8 @@ describe 'peadm::restore' do
 
   let(:pe_version) { '2025.11.0' }
   let(:unknown_version) do
-    'Warning: the PE version of the target is unknown (its cluster configuration and ' \
-      '/opt/puppetlabs/server/pe_build could not be read), so the app databases are not restored'
+    'Warning: the PE version of the target could not be determined (/opt/puppetlabs/server/pe_build is missing or unreadable), ' \
+      'so the app databases are not restored'
   end
   # option keys of the app databases whose dump is present in the backup
   let(:dumps_in_backup) { ['hac', 'patching', 'infra-assistant', 'workflow', 'inventory', 'code-manager'] }
@@ -285,6 +285,80 @@ describe 'peadm::restore' do
       it "does not warn a #{type} restore" do
         expect_out_message.with_params(unknown_version).not_be_called
         expect(run_plan('peadm::restore', { 'targets' => 'primary', 'input_file' => '/input/file.tar.gz', 'restore_type' => type })).to be_ok
+      end
+    end
+  end
+
+  # config loaded from the backup: the target's own pe_build decides, for custom as for migration
+  context 'custom restore when the cluster configuration is loaded from the backup' do
+    let(:target_pe_build) { "2025.11.0\n" }
+
+    def restore_with_config_from_backup(type)
+      allow_task('peadm::get_peadm_config').always_return({})
+      Tempfile.create(['peadm_config', '.json']) do |file|
+        file.write({ 'params' => { 'primary_host' => 'primary', 'primary_postgresql_host' => 'postgres' }, 'pe_version' => '2026.0.0' }.to_json)
+        file.flush
+        allow_download("#{recovery_dir}/peadm/peadm_config.json").return do |targets, _source, _destination, _params|
+          Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'path' => file.path }) })
+        end
+        params = { 'targets' => 'primary', 'input_file' => '/input/file.tar.gz', 'restore_type' => type }
+        expect(run_plan('peadm::restore', params)).to be_ok
+      end
+    end
+
+    it 'restores the app databases of the target version' do
+      restore_with_config_from_backup('custom')
+      expect(restored_databases).to include('pe-hac', 'pe-workflow')
+      expect(restored_databases).not_to include('pe-code-manager')
+    end
+
+    ['recovery', 'recovery-db'].each do |type|
+      it "does not read the target's pe_build for a #{type} restore" do
+        restore_with_config_from_backup(type)
+        expect(call_log.none? { |c| c.include?('/opt/puppetlabs/server/pe_build') }).to be true
+      end
+    end
+  end
+
+  context 'on PE 2026.0 with custom options omitted' do
+    let(:pe_version) { '2026.0.0' }
+
+    it 'restores pe-code-manager' do
+      expect(run_plan('peadm::restore', { 'targets' => 'primary', 'input_file' => '/input/file.tar.gz', 'restore_type' => 'custom' })).to be_ok
+      expect(restored_databases).to include('pe-code-manager')
+    end
+  end
+
+  # the service secret keys saved with the databases are put back, as for a recovery restore
+  context 'service secret keys' do
+    def secrets_command(key)
+      call_log.find { |c| c.include?("#{recovery_dir}/#{key}/secrets") && c.include?('chown -R --reference') }
+    end
+
+    it 'restores the keys that go with the restored app databases' do
+      expect(run_plan('peadm::restore', migration_params)).to be_ok
+      expect(secrets_command('workflow')).to include('/etc/puppetlabs/workflow-service/conf.d/secrets')
+      expect(secrets_command('patching')).to include('/etc/puppetlabs/patching-service/conf.d/secrets')
+      expect(secrets_command('infra-assistant')).to include('/etc/puppetlabs/infra-assistant/conf.d/secrets')
+      expect(secrets_command('hac')).to be_nil
+    end
+
+    it 'restores them after the services are stopped and before the databases are restored' do
+      expect(run_plan('peadm::restore', migration_params)).to be_ok
+      stop = call_log.index { |c| c.include?('systemctl stop pe-console-services') }
+      keys = call_log.index { |c| c.include?("#{recovery_dir}/workflow/secrets") }
+      first_restore = call_log.index { |c| c.include?('pg_restore') }
+      expect(keys).to be > stop
+      expect(keys).to be < first_restore
+    end
+
+    context 'when the dump of a database is not in the backup' do
+      let(:dumps_in_backup) { ['hac', 'patching'] }
+
+      it 'does not restore the keys of that database' do
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+        expect(secrets_command('patching')).not_to be_nil
+        expect(secrets_command('workflow')).to be_nil
       end
     end
   end

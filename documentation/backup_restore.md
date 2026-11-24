@@ -68,7 +68,26 @@ To customize the items you back up, first create a JSON file in which you define
   }
 }
 ```
-With `backup_type` set to `custom`, options you leave out of the `backup` parameter default to `true`. This includes the options for the app databases that exist for your PE version: `inventory` (all versions), `hac` (2023.8 and later), `patching` (2025.0 and later), `infra-assistant` (2025.3 and later), `workflow` (2025.6 and later) and `code-manager` (2026.0 and later). The list of databases is derived from `peadm::pe_db_names`, so a database that your PE version does not have is never dumped, and one that is not present on the primary is skipped with a warning. These databases add to the backup size and time, so to leave one out, set it to `false`, for example `"hac": false`. The example above does not list them, so it also backs up the app databases. The `migration` backup type includes them too. The `recovery` type does not dump them separately. If the PE version cannot be determined and you asked for app databases, the plan warns that they are not backed up. `recovery_opts.json` in the backup lists the options that were requested, not which databases were actually dumped.
+With `backup_type` set to `custom`, options you leave out of the `backup` parameter default to `true`. This includes the options for the app databases that exist for your PE version:
+
+- `inventory` (all versions)
+- `hac` (2023.8 and later)
+- `patching` (2025.0 and later)
+- `infra-assistant` (2025.3 and later)
+- `workflow` (2025.6 and later)
+- `code-manager`, the `pe-code-manager` database and not the code files, which are the `code` option (2026.0 and later)
+
+The `migration` backup type includes them too. The `recovery` type does not dump them separately.
+
+The list of databases is derived from `peadm::pe_db_names`:
+
+- An option for a database that your PE version does not have, for example `"code-manager": true` on PE 2025.x, is ignored without a warning.
+- A database that your PE version has but that is not present on the primary is skipped with a warning.
+- If the PE version cannot be determined and you asked for app databases, the plan warns that they are not backed up.
+- The secret keys of `infra-assistant`, `patching` and `workflow` are copied with their dumps, because they encrypt data in those databases and `puppet-backup` does not save them.
+- These databases add to the backup size and time. To leave one out, set it to `false`, for example `"hac": false`. The example above does not list them, so it also backs up the app databases.
+- `recovery_opts.json` in the backup lists the options that were requested, not which databases were actually dumped, and the backup can contain empty directories for options that were not dumped.
+- PEADM reads the PE version from `/opt/puppetlabs/server/pe_build`. A pre-release version string, such as one ending in `-rc1`, can be matched to an older release than it is, and then fewer databases are selected.
 
 When you have created the JSON file specifying your custom backup, run the `peadm::backup` plan, including the `--params` option and specifying the relevant filename (and file path if necessary). For example:  
 ```
@@ -93,7 +112,14 @@ To customize the items you restore, create a JSON file in which you define the `
 }
 ```
 
-As with `backup`, with `restore_type` set to `custom` the options left out of the `restore` parameter default to `true`, including the app database options. An app database is restored only if its dump is in the backup, and the plan warns about the selected ones it skips, so backups made by older versions of PEADM, which did not contain these dumps, still restore. The plan checks, before it stops any service, that each of these databases exists on the target, and warns about the ones it skips. It reads the PE version from the target's cluster configuration, or from `/opt/puppetlabs/server/pe_build` on the target if that configuration cannot be read, for example on a freshly rebuilt primary. The configuration saved in the backup describes the source cluster, so its PE version is never used. If the target's version cannot be read either, and app databases are still selected, the plan restores none of them and warns about it.
+As with `backup`, with `restore_type` set to `custom` the options left out of the `restore` parameter default to `true`, including the app database options.
+
+- An app database is restored only if its dump is in the backup, and the plan warns about the selected ones it skips. Backups made by older versions of PEADM, which did not contain these dumps, still restore.
+- The plan also checks, before it stops any service, that each of these databases exists on the target, and warns about the ones it skips.
+- The secret keys saved with the dumps of `infra-assistant`, `patching` and `workflow` are put back with them.
+- For the `custom` and `migration` types the plan reads the PE version from the target's cluster configuration, or from `/opt/puppetlabs/server/pe_build` on the target if that configuration cannot be read, for example on a freshly rebuilt primary. The configuration saved in the backup describes the source cluster, so its PE version is never used. If the target's version cannot be determined and app databases are still selected, the plan restores none of them and warns about it.
+- A dump from a newer PE release that the target's version has no database for is ignored without a warning.
+- The plan stops the console, nginx, pxp-agent, puppetserver, orchestration, puppet and puppetdb services before it restores the databases. It does not stop services that only use the app databases, such as the patching, workflow and infra-assistant services, if they run as separate units. Check that none is running against a database you are restoring, and restart them afterwards.
 
 When you have created the JSON file specifying your custom restore options, run the `peadm::restore` plan, including the `--params` option and specifying the relevant filename (and file path if necessary). For example:
 ```

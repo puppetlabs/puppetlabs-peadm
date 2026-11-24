@@ -201,6 +201,62 @@ describe 'peadm::backup' do
     end
   end
 
+  # The service secret keys encrypt data in their databases and puppet-backup does
+  # not save them, so they travel with the databases they belong to
+  context 'service secret keys' do
+    def secrets_command(service)
+      call_log.find { |c| c.include?("/etc/puppetlabs/#{service}/conf.d/secrets") && c.include?('cp -rp') }
+    end
+
+    it 'copies the keys of the selected app databases that have them, next to their dumps' do
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok
+      ['infra-assistant', 'patching', 'workflow'].zip(['infra-assistant', 'patching-service', 'workflow-service']).each do |key, service|
+        command = secrets_command(service)
+        expect(command).not_to be_nil, "no copy of the #{service} keys"
+        expect(command).to include("#{backup_dir}/#{key}/secrets")
+        expect(command).to include("if [ -d /etc/puppetlabs/#{service}/conf.d/secrets ]")
+      end
+    end
+
+    it 'does not copy the keys of an app database that was not selected' do
+      only_workflow = { 'activity' => false, 'ca' => false, 'classifier' => false, 'code' => false, 'config' => false,
+                        'orchestrator' => false, 'puppetdb' => false, 'rbac' => false, 'code-manager' => false, 'hac' => false,
+                        'infra-assistant' => false, 'inventory' => false, 'patching' => false, 'workflow' => true }
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'custom', 'backup' => only_workflow })).to be_ok
+      expect(secrets_command('workflow-service')).not_to be_nil
+      expect(secrets_command('patching-service')).to be_nil
+      expect(secrets_command('infra-assistant')).to be_nil
+    end
+
+    context 'when the database does not exist on the primary' do
+      let(:existing_dbs) { ['pe-activity', 'pe-orchestrator', 'pe-rbac', 'pe-hac', 'postgres'] }
+
+      it 'does not copy its keys' do
+        expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok
+        expect(secrets_command('workflow-service')).to be_nil
+      end
+    end
+
+    it 'does not copy any for a recovery backup beyond the ones it already copies' do
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'recovery' })).to be_ok
+      expect(call_log.none? { |c| c.include?("#{backup_dir}/workflow/secrets") }).to be true
+    end
+  end
+
+  context 'on PE 2026.0 with custom options omitted' do
+    let(:pe_version) { '2026.0.0' }
+
+    it 'dumps pe-code-manager (custom defaults every app database to on)' do
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'custom' })).to be_ok
+      expect(dumped_databases).to include('pe-code-manager')
+    end
+
+    it 'dumps pe-code-manager for a migration backup' do
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok
+      expect(dumped_databases).to include('pe-code-manager')
+    end
+  end
+
   context 'recovery backup' do
     it 'leaves the app databases to puppet-backup (config scope)' do
       expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'recovery' })).to be_ok

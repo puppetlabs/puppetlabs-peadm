@@ -250,6 +250,19 @@ plan peadm::backup (
       | CMD
   }
 # lint:endignore
+  # The secret keys of the services whose app databases are dumped go with their
+  # dumps: they encrypt data in those databases and puppet-backup does not save
+  # them (a recovery backup copies them separately, above).
+  $app_db_secrets = peadm::app_db_secret_services().filter |$key,$_| { $key in $app_databases }
+  unless $app_db_secrets.empty {
+    out::message('# Backing up service secret keys of the app databases')
+    $app_secrets_copy = $app_db_secrets.map |$key,$svc| {
+      $src = "/etc/puppetlabs/${svc}/conf.d/secrets"
+      "if [ -d ${src} ]; then cp -rp ${src} ${shellquote("${backup_directory}/${key}/secrets")}; fi"
+    }
+    run_command($app_secrets_copy.join(' && '), $targets)
+  }
+
   $backup_databases.each |$name,$database_target| {
     out::message("# Backing up database pe-${shellquote($name)}")
     run_command(@("CMD"/L), $targets)

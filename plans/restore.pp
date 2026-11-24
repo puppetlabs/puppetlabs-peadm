@@ -162,13 +162,14 @@ plan peadm::restore (
   # Only restore an app database whose dump is in the backup (backups made
   # before PE-47071 have none) and which exists on the target. Both are checked
   # here, before any service is stopped, because the restore loop below drops
-  # schemas and fails on a missing database. The checks are skipped when none are
-  # selected, because run_command needs a command.
+  # schemas and fails on a missing database. They are skipped when none are
+  # selected: the dump probe would have no command to run, and the listing would
+  # go unused.
   if $selected_app_dbs.empty {
     $app_dbs_to_restore = []
     $app_dbs_requested = peadm::app_db_opts('9999.0.0').any |$key| { $recovery_opts[$key] == true }
     if $app_dbs_requested and $target_pe_version =~ Undef {
-      out::message('Warning: the PE version of the target is unknown (its cluster configuration and /opt/puppetlabs/server/pe_build could not be read), so the app databases are not restored')
+      out::message('Warning: the PE version of the target could not be determined (/opt/puppetlabs/server/pe_build is missing or unreadable), so the app databases are not restored')
     }
   } else {
 # lint:ignore:strict_indent
@@ -455,6 +456,21 @@ plan peadm::restore (
       "if [ -d ${shellquote($src)} ] && [ -d ${dest} ]; then ${copy}; fi"
     }
     run_command($restore_secrets.join(' && '), $primary_target)
+  }
+
+  # Put back the secret keys that go with the restored app databases, as for a
+  # recovery restore: without them the restored data can't be decrypted. Ownership
+  # is taken from the existing secrets directory, as in the recovery case above.
+  $app_db_secrets = peadm::app_db_secret_services().filter |$key,$_| { $key in $app_dbs_to_restore }
+  unless $app_db_secrets.empty {
+    out::message('# Restoring service secret keys of the app databases')
+    $restore_app_secrets = $app_db_secrets.map |$key,$svc| {
+      $src = "${recovery_directory}/${key}/secrets"
+      $dest = "/etc/puppetlabs/${svc}/conf.d/secrets"
+      $copy = "cp -r --preserve=mode,timestamps ${shellquote($src)}/. ${dest}/ && chown -R --reference=${dest} ${dest}"
+      "if [ -d ${shellquote($src)} ] && [ -d ${dest} ]; then ${copy}; fi"
+    }
+    run_command($restore_app_secrets.join(' && '), $primary_target)
   }
 
   #$database_to_restore.each |Integer $index, Boolean $value | {

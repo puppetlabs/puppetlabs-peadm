@@ -17,6 +17,7 @@
 ### Functions
 
 * [`peadm::app_db_opts`](#peadm--app_db_opts): Recovery option names of the app databases that exist for a PE version
+* [`peadm::app_db_secret_services`](#peadm--app_db_secret_services): App database options whose data is encrypted with a service's secret keys, mapped to that service
 * [`peadm::assert_supported_architecture`](#peadm--assert_supported_architecture): Assert that the architecture given is a supported one
 * [`peadm::assert_supported_bolt_version`](#peadm--assert_supported_bolt_version): Assert that the Bolt executable running PEAdm is a supported version
 * [`peadm::assert_supported_pe_version`](#peadm--assert_supported_pe_version): Assert that the PE version given is supported by PEAdm
@@ -204,6 +205,26 @@ Returns: `Array[String]` The recovery option names, e.g. `['inventory', 'hac', '
 Data type: `Optional[String]`
 
 The PE version of the cluster, or undef when it is unknown
+
+### <a name="peadm--app_db_secret_services"></a>`peadm::app_db_secret_services`
+
+Type: Puppet Language
+
+`puppet-backup` does not save these keys, so backup and restore copy the keys of
+a service together with the dump of its database. The services are the ones
+`peadm::secret_key_services` lists that have an app database. The keys of
+`console-services` and `orchestration-services` go with the `rbac` and
+`orchestrator` options instead.
+
+#### `peadm::app_db_secret_services()`
+
+`puppet-backup` does not save these keys, so backup and restore copy the keys of
+a service together with the dump of its database. The services are the ones
+`peadm::secret_key_services` lists that have an app database. The keys of
+`console-services` and `orchestration-services` go with the `rbac` and
+`orchestrator` options instead.
+
+Returns: `Hash[String, String]` A hash of recovery option name => service name
 
 ### <a name="peadm--assert_supported_architecture"></a>`peadm::assert_supported_architecture`
 
