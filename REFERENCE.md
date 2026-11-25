@@ -1118,11 +1118,11 @@ Maximum length of the returned string.
 
 Type: Puppet Language
 
-puppet-backup does not include these, so a recovery backup copies them separately.
+puppet-backup does not include these, so a recovery backup copies them separately (custom and migration backups copy those of the app databases, see peadm::app_db_secret_services).
 
 #### `peadm::secret_key_services()`
 
-puppet-backup does not include these, so a recovery backup copies them separately.
+puppet-backup does not include these, so a recovery backup copies them separately (custom and migration backups copy those of the app databases, see peadm::app_db_secret_services).
 
 Returns: `Array[String]`
 

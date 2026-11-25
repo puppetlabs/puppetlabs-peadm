@@ -470,7 +470,7 @@ plan peadm::restore (
       $copy = "cp -r --preserve=mode,timestamps ${shellquote($src)}/. ${dest}/ && chown -R --reference=${dest} ${dest}"
       "if [ -d ${shellquote($src)} ] && [ -d ${dest} ]; then ${copy}; else echo ${key}; fi"
     }
-    $app_secrets_missing = run_command($restore_app_secrets.join(' && '), $primary_target).first['stdout'].split(/\s+/).filter |$key| { $key != '' }
+    $app_secrets_missing = run_command($restore_app_secrets.join(' && '), $primary_target).first['stdout'].split(/\s+/).filter |$key| { $key in $app_db_secrets }
     unless $app_secrets_missing.empty {
       out::message("Warning: the service secret keys of the app databases ${app_secrets_missing.join(', ')} were not restored (missing from the backup or from the target), so their restored data may not be readable")
     }

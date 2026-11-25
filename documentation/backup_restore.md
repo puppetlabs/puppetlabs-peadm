@@ -141,10 +141,18 @@ The following table shows the items you can specify and indicates what is includ
 | `orchestrator ` | Orchestrator database and secrets                                                                        |                    |
 | `puppetdb`      | PuppetDB database (including support for XL where puppetdb is running on an external db server)          | ✅                  |
 | `rbac`          | RBAC database and secrets                                                                                |                    |
+| `inventory`     | Inventory database                                                                                       |                    |
+| `hac`           | HAC database (PE 2023.8 and later)                                                                       |                    |
+| `patching`      | Patching database and secret keys (PE 2025.0 and later)                                                  |                    |
+| `infra-assistant` | Infra assistant database and secret keys (PE 2025.3 and later)                                         |                    |
+| `workflow`      | Workflow database and secret keys (PE 2025.6 and later)                                                  |                    |
+| `code-manager`  | Code Manager database (PE 2026.0 and later)                                                              |                    |
+
+The app databases (`inventory` to `code-manager`) are only used by the `custom` and `migration` types. See the sections above.
 
 **Note**: The PEADM backup and restore plans utilize the `puppet-backup` tool for backing up and restoring `ca`, `code` and `config`. For `config`, the data backed up includes the `activity`, `classifier`, `orchestrator`, and `rbac` databases.
 
-**Note**: `puppet-backup` does not include the secret keys used to encrypt sensitive data in those databases. A `recovery` backup therefore also copies the `/etc/puppetlabs/<service>/conf.d/secrets` directories of `console-services`, `orchestration-services`, `infra-assistant`, `patching-service` and `workflow-service`, and a `recovery` restore puts them back. Without them, a restore onto a rebuilt primary cannot decrypt that data. Backups taken with older PEADM versions do not contain these keys; back them up separately.
+**Note**: `puppet-backup` does not include the secret keys used to encrypt sensitive data in those databases. A `recovery` backup therefore also copies the `/etc/puppetlabs/<service>/conf.d/secrets` directories of `console-services`, `orchestration-services`, `infra-assistant`, `patching-service` and `workflow-service`, and a `recovery` restore puts them back. The `custom` and `migration` types copy the keys of `infra-assistant`, `patching` and `workflow` with their databases. Without them, a restore onto a rebuilt primary cannot decrypt that data. Backups taken with older PEADM versions do not contain these keys; back them up separately.
 
 **Note:** The output for the `peadm::backup` plan differs from the output that is returned when you manually run the [`puppet-backup create` command](https://puppet.com/docs/pe/latest/backing_up_and_restoring_pe.html#back_up_pe_infrastructure).
 

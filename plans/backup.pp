@@ -260,7 +260,7 @@ plan peadm::backup (
       $src = "/etc/puppetlabs/${svc}/conf.d/secrets"
       "if [ -d ${src} ]; then cp -rp ${src} ${shellquote("${backup_directory}/${key}/secrets")}; else echo ${key}; fi"
     }
-    $app_secrets_missing = run_command($app_secrets_copy.join(' && '), $targets).first['stdout'].split(/\s+/).filter |$key| { $key != '' }
+    $app_secrets_missing = run_command($app_secrets_copy.join(' && '), $targets).first['stdout'].split(/\s+/).filter |$key| { $key in $app_db_secrets }
     unless $app_secrets_missing.empty {
       out::message("Warning: the service secret keys of the app databases ${app_secrets_missing.join(', ')} were not found on the primary, so they are not in the backup")
     }

@@ -208,6 +208,10 @@ describe 'peadm::backup' do
   # The service secret keys encrypt data in their databases and puppet-backup does
   # not save them, so they travel with the databases they belong to
   context 'service secret keys' do
+    def not_found_warning(keys)
+      "Warning: the service secret keys of the app databases #{keys} were not found on the primary, so they are not in the backup"
+    end
+
     def secrets_command(service)
       call_log.find { |c| c.include?("/etc/puppetlabs/#{service}/conf.d/secrets") && c.include?('cp -rp') }
     end
@@ -236,13 +240,24 @@ describe 'peadm::backup' do
       let(:secrets_missing) { ['workflow', 'patching'] }
 
       it 'warns that the keys are not in the backup' do
-        expect_out_message.with_params('Warning: the service secret keys of the app databases workflow, patching were not found on the primary, so they are not in the backup')
+        expect_out_message.with_params(not_found_warning('workflow, patching'))
+        expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok
+      end
+    end
+
+    context 'when the command prints something that is not a key' do
+      let(:secrets_missing) { ['Last login: today', 'workflow'] }
+
+      it 'names only the real keys in the warning' do
+        expect_out_message.with_params(not_found_warning('workflow'))
         expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok
       end
     end
 
     it 'does not warn when every keys directory is there' do
-      expect_out_message.with_params(%r{service secret keys}).not_be_called
+      ['workflow', 'patching', 'infra-assistant', 'workflow, patching, infra-assistant'].each do |keys|
+        expect_out_message.with_params(not_found_warning(keys)).not_be_called
+      end
       expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok
     end
 

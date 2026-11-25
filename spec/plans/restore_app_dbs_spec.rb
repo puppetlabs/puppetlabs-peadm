@@ -339,6 +339,11 @@ describe 'peadm::restore' do
 
   # the service secret keys saved with the databases are put back, as for a recovery restore
   context 'service secret keys' do
+    def not_restored_warning(keys)
+      "Warning: the service secret keys of the app databases #{keys} were not restored " \
+        '(missing from the backup or from the target), so their restored data may not be readable'
+    end
+
     def secrets_command(key)
       call_log.find { |c| c.include?("#{recovery_dir}/#{key}/secrets") && c.include?('chown -R --reference') }
     end
@@ -364,16 +369,24 @@ describe 'peadm::restore' do
       let(:secrets_missing) { ['workflow'] }
 
       it 'warns that the restored data may not be readable' do
-        expect_out_message.with_params(
-          'Warning: the service secret keys of the app databases workflow were not restored ' \
-          '(missing from the backup or from the target), so their restored data may not be readable',
-        )
+        expect_out_message.with_params(not_restored_warning('workflow'))
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+      end
+    end
+
+    context 'when the command prints something that is not a key' do
+      let(:secrets_missing) { ['Last login: today', 'workflow'] }
+
+      it 'names only the real keys in the warning' do
+        expect_out_message.with_params(not_restored_warning('workflow'))
         expect(run_plan('peadm::restore', migration_params)).to be_ok
       end
     end
 
     it 'does not warn when the keys are put back' do
-      expect_out_message.with_params(%r{service secret keys of the app databases .* were not restored}).not_be_called
+      ['workflow', 'patching', 'infra-assistant', 'workflow, patching, infra-assistant'].each do |keys|
+        expect_out_message.with_params(not_restored_warning(keys)).not_be_called
+      end
       expect(run_plan('peadm::restore', migration_params)).to be_ok
     end
 
