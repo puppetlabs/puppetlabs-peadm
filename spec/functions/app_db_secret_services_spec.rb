@@ -17,7 +17,7 @@ describe 'peadm::app_db_secret_services' do
   end
 
   it 'only names options that peadm::app_db_opts can return' do
-    options = ['inventory', 'hac', 'patching', 'infra-assistant', 'workflow', 'code-manager']
+    options = call_function('peadm::app_db_opts', '9999.0.0')
     expect(options).to include(*mapping.keys)
   end
 end

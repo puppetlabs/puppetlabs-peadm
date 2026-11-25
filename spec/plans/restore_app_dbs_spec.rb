@@ -15,6 +15,8 @@ describe 'peadm::restore' do
   # option keys of the app databases whose dump is present in the backup
   let(:dumps_in_backup) { ['hac', 'patching', 'infra-assistant', 'workflow', 'inventory', 'code-manager'] }
   let(:call_log) { [] }
+  # option keys whose keys could not be put back (missing from the backup or the target)
+  let(:secrets_missing) { [] }
   # contents of /opt/puppetlabs/server/pe_build on the target
   let(:target_pe_build) { '' }
   # databases `psql -l` reports on the target
@@ -45,6 +47,8 @@ describe 'peadm::restore' do
       # pe-ca restore is out of scope here: no pe-ca dump, so report 'skip'
       stdout = if command.include?('pe-ca.dump.d')
                  'skip'
+               elsif command.include?('; else echo ')
+                 secrets_missing.join("\n")
                elsif command.include?('/opt/puppetlabs/server/pe_build')
                  target_pe_build
                elsif command.include?('psql -lqt')
@@ -81,6 +85,8 @@ describe 'peadm::restore' do
       expect(restore).to include('user=pe-hac')
       expect(restore).to include("-Fd #{recovery_dir}/hac/pe-hac.dump.d")
       expect(call_log.any? { |c| c.include?("-d 'pe-hac'") && c.include?('DROP EXTENSION IF EXISTS pglogical CASCADE') }).to be true
+      # positive control for the "no schema dropped" assertions below
+      expect(call_log.any? { |c| c.include?("-d 'pe-hac'") && c.include?('DROP SCHEMA public') }).to be true
     end
 
     context 'when an app database does not exist on the target' do
@@ -90,6 +96,7 @@ describe 'peadm::restore' do
         expect_out_message.with_params('Warning: not restoring the app databases hac: they do not exist on the target')
         expect(run_plan('peadm::restore', migration_params)).to be_ok
         expect(restored_databases).not_to include('pe-hac')
+        expect(call_log.none? { |c| c.include?("-d 'pe-hac'") && c.include?('DROP SCHEMA public') }).to be true
         expect(restored_databases).to include('pe-workflow', 'pe-patching', 'pe-inventory')
         listing = call_log.index { |c| c.include?('psql -lqt') }
         expect(listing).to be < call_log.index { |c| c.include?('systemctl stop pe-console-services') }
@@ -111,6 +118,7 @@ describe 'peadm::restore' do
         expect_out_message.with_params('Warning: not restoring the app databases inventory, hac, patching, infra-assistant, workflow: their dumps are not in the backup')
         expect(run_plan('peadm::restore', migration_params)).to be_ok
         expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb'])
+        expect(call_log.none? { |c| c.match?(%r{-d 'pe-(hac|patching|workflow|inventory|infra-assistant)'}) && c.include?('DROP SCHEMA public') }).to be true
       end
     end
 
@@ -350,6 +358,23 @@ describe 'peadm::restore' do
       first_restore = call_log.index { |c| c.include?('pg_restore') }
       expect(keys).to be > stop
       expect(keys).to be < first_restore
+    end
+
+    context 'when the keys cannot be put back' do
+      let(:secrets_missing) { ['workflow'] }
+
+      it 'warns that the restored data may not be readable' do
+        expect_out_message.with_params(
+          'Warning: the service secret keys of the app databases workflow were not restored ' \
+          '(missing from the backup or from the target), so their restored data may not be readable',
+        )
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+      end
+    end
+
+    it 'does not warn when the keys are put back' do
+      expect_out_message.with_params(%r{service secret keys of the app databases .* were not restored}).not_be_called
+      expect(run_plan('peadm::restore', migration_params)).to be_ok
     end
 
     context 'when the dump of a database is not in the backup' do

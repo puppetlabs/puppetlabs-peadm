@@ -10,6 +10,8 @@ describe 'peadm::backup' do
 
   let(:pe_version) { '2025.11.0' }
   let(:call_log) { [] }
+  # option keys whose service secrets directory is missing on the primary
+  let(:secrets_missing) { [] }
   let(:command_targets) { {} }
   # databases `psql -l` reports on the primary
   let(:existing_dbs) do
@@ -33,6 +35,8 @@ describe 'peadm::backup' do
       # report a filesystem-backed CA so the pe-ca handling stays out of the way
       stdout = if command.include?('database-storage-service')
                  'filesystem'
+               elsif command.include?('; else echo ')
+                 secrets_missing.join("\n")
                elsif command.include?('psql -lqt')
                  existing_dbs.map { |db| " #{db.ljust(20)} | pe-postgres | UTF8 | en_US.UTF-8 |" }.join("\n") + "\n"
                else
@@ -226,6 +230,20 @@ describe 'peadm::backup' do
       expect(secrets_command('workflow-service')).not_to be_nil
       expect(secrets_command('patching-service')).to be_nil
       expect(secrets_command('infra-assistant')).to be_nil
+    end
+
+    context 'when the service has no secrets directory' do
+      let(:secrets_missing) { ['workflow', 'patching'] }
+
+      it 'warns that the keys are not in the backup' do
+        expect_out_message.with_params('Warning: the service secret keys of the app databases workflow, patching were not found on the primary, so they are not in the backup')
+        expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok
+      end
+    end
+
+    it 'does not warn when every keys directory is there' do
+      expect_out_message.with_params(%r{service secret keys}).not_be_called
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok
     end
 
     context 'when the database does not exist on the primary' do

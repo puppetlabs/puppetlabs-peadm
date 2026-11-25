@@ -468,9 +468,12 @@ plan peadm::restore (
       $src = "${recovery_directory}/${key}/secrets"
       $dest = "/etc/puppetlabs/${svc}/conf.d/secrets"
       $copy = "cp -r --preserve=mode,timestamps ${shellquote($src)}/. ${dest}/ && chown -R --reference=${dest} ${dest}"
-      "if [ -d ${shellquote($src)} ] && [ -d ${dest} ]; then ${copy}; fi"
+      "if [ -d ${shellquote($src)} ] && [ -d ${dest} ]; then ${copy}; else echo ${key}; fi"
     }
-    run_command($restore_app_secrets.join(' && '), $primary_target)
+    $app_secrets_missing = run_command($restore_app_secrets.join(' && '), $primary_target).first['stdout'].split(/\s+/).filter |$key| { $key != '' }
+    unless $app_secrets_missing.empty {
+      out::message("Warning: the service secret keys of the app databases ${app_secrets_missing.join(', ')} were not restored (missing from the backup or from the target), so their restored data may not be readable")
+    }
   }
 
   #$database_to_restore.each |Integer $index, Boolean $value | {
