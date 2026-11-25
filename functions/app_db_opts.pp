@@ -14,6 +14,11 @@
 # `puppetdb` is not in `peadm::pe_db_names`. The option name is the database
 # name without the `pe-` prefix, which is why some are hyphenated.
 #
+# A CI or release candidate build has a suffix after the version
+# (`2026.1.0-rc3-44-g4f2ca9f`). A semantic version range never matches a
+# pre-release, so the suffix is dropped and the build is treated as the release
+# it leads up to: its databases are those of that release.
+#
 # @param pe_ver The PE version of the cluster, or undef when it is unknown
 # @return The recovery option names, e.g. `['inventory', 'hac', 'patching']`. Empty when the version is unknown.
 function peadm::app_db_opts (
@@ -31,7 +36,9 @@ function peadm::app_db_opts (
     'pe-ca',
   ]
 
-  (peadm::pe_db_names($pe_ver) - $handled_elsewhere).map |$db| {
+  $release = regsubst($pe_ver, /^(\d+\.\d+\.\d+).*$/, '\1')
+
+  (peadm::pe_db_names($release) - $handled_elsewhere).map |$db| {
     regsubst($db, /^pe-/, '')
   }
 }

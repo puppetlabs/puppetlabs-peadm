@@ -88,7 +88,7 @@ The list of databases is derived from `peadm::pe_db_names`:
 - The secret keys of `infra-assistant`, `patching` and `workflow` are copied with their dumps, because they encrypt data in those databases and `puppet-backup` does not save them. If a service has no secrets directory on the primary, the backup warns and carries on without them.
 - These databases add to the backup size and time. To leave one out, set it to `false`, for example `"hac": false`. The example above does not list them, so it also backs up the app databases.
 - `recovery_opts.json` in the backup lists the options that were requested, not which databases were actually dumped, and the backup can contain empty directories for options that were not dumped.
-- PEADM reads the PE version from `/opt/puppetlabs/server/pe_build`. A pre-release version string, such as one ending in `-rc1`, can be matched to an older release than it is, and then fewer databases are selected.
+- PEADM reads the PE version from `/opt/puppetlabs/server/pe_build`. A pre-release or CI build string, such as `2026.1.0-rc3-44-g4f2ca9f`, is treated as the release it leads up to (`2026.1.0`), so it gets that release's databases.
 
 When you have created the JSON file specifying your custom backup, run the `peadm::backup` plan, including the `--params` option and specifying the relevant filename (and file path if necessary). For example:  
 ```

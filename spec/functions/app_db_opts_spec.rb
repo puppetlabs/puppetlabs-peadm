@@ -6,6 +6,21 @@ require 'spec_helper'
 # backup and restore handle generically from peadm::pe_db_names, so a database
 # added there cannot silently fall out of backup again (PE-47071).
 describe 'peadm::app_db_opts' do
+  # CI and release candidate builds carry a suffix in /opt/puppetlabs/server/pe_build. A semantic
+  # version range never matches a pre-release, so without normalising it such a build would get
+  # only the unconditional databases and the others would be dropped from the backup silently.
+  it 'treats a pre-release build as the release it leads up to' do
+    is_expected.to run.with_params('2026.1.0-rc3-44-g4f2ca9f').and_return(['inventory', 'hac', 'patching', 'infra-assistant', 'workflow', 'code-manager'])
+  end
+
+  it 'treats a release candidate of 2025.11 as 2025.11' do
+    is_expected.to run.with_params('2025.11.0-rc1').and_return(['inventory', 'hac', 'patching', 'infra-assistant', 'workflow'])
+  end
+
+  it 'keeps a pre-release of a version before a gate below that gate' do
+    is_expected.to run.with_params('2025.5.0-rc2').and_return(['inventory', 'hac', 'patching', 'infra-assistant'])
+  end
+
   it 'returns no options when the PE version is unknown' do
     is_expected.to run.with_params(nil).and_return([])
   end

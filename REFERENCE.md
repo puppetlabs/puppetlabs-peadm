@@ -182,6 +182,11 @@ goes through the classification API and `ca` has its own handling), and
 `puppetdb` is not in `peadm::pe_db_names`. The option name is the database
 name without the `pe-` prefix, which is why some are hyphenated.
 
+A CI or release candidate build has a suffix after the version
+(`2026.1.0-rc3-44-g4f2ca9f`). A semantic version range never matches a
+pre-release, so the suffix is dropped and the build is treated as the release
+it leads up to: its databases are those of that release.
+
 #### `peadm::app_db_opts(Optional[String] $pe_ver = undef)`
 
 Backup and restore handle these databases generically: one `pg_dump` /
@@ -197,6 +202,11 @@ The databases with their own handling are left out: `activity`, `classifier`,
 goes through the classification API and `ca` has its own handling), and
 `puppetdb` is not in `peadm::pe_db_names`. The option name is the database
 name without the `pe-` prefix, which is why some are hyphenated.
+
+A CI or release candidate build has a suffix after the version
+(`2026.1.0-rc3-44-g4f2ca9f`). A semantic version range never matches a
+pre-release, so the suffix is dropped and the build is treated as the release
+it leads up to: its databases are those of that release.
 
 Returns: `Array[String]` The recovery option names, e.g. `['inventory', 'hac', 'patching']`. Empty when the version is unknown.
 
