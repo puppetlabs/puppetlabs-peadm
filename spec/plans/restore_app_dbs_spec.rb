@@ -384,7 +384,7 @@ describe 'peadm::restore' do
     end
 
     it 'does not warn when the keys are put back' do
-      ['workflow', 'patching', 'infra-assistant', 'workflow, patching, infra-assistant'].each do |keys|
+      ['', 'workflow', 'patching', 'infra-assistant', 'infra-assistant, patching, workflow'].each do |keys|
         expect_out_message.with_params(not_restored_warning(keys)).not_be_called
       end
       expect(run_plan('peadm::restore', migration_params)).to be_ok

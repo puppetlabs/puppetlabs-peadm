@@ -255,7 +255,7 @@ describe 'peadm::backup' do
     end
 
     it 'does not warn when every keys directory is there' do
-      ['workflow', 'patching', 'infra-assistant', 'workflow, patching, infra-assistant'].each do |keys|
+      ['', 'workflow', 'patching', 'infra-assistant', 'infra-assistant, patching, workflow'].each do |keys|
         expect_out_message.with_params(not_found_warning(keys)).not_be_called
       end
       expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok
