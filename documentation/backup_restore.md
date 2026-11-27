@@ -84,6 +84,7 @@ The list of databases is derived from `peadm::pe_db_names`:
 
 - An option for a database that your PE version does not have, for example `"code-manager": true` on PE 2025.x, is ignored without a warning.
 - A database that your PE version has but that is not present on the primary is skipped with a warning.
+- On recent PE builds the `config` scope of `puppet-backup` already contains the app databases (checked on PE 2026.1.0-rc3), so a `custom` backup that keeps `config` selected, which is the default, has them twice, and a restore loads both. This is redundant but harmless. A `migration` backup does not select `config` by default, so the dumps described here are what carries these databases. Deselect an app database in `backup` if you do not want its dump.
 - If the PE version cannot be determined (the file is missing or empty, or does not start with a version such as `2026.1.0`) and you asked for app databases, the plan warns that they are not backed up.
 - The secret keys of `infra-assistant`, `patching` and `workflow` are copied with their dumps, because they encrypt data in those databases and `puppet-backup` does not save them. If a service has no secrets directory on the primary, the backup warns and carries on without them.
 - These databases add to the backup size and time. To leave one out, set it to `false`, for example `"hac": false`. The example above does not list them, so it also backs up the app databases.

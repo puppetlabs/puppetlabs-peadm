@@ -111,6 +111,16 @@ describe 'peadm::restore' do
       expect(probe).not_to include('code-manager')
     end
 
+    context 'when the dump probe prints something that is not a key' do
+      let(:dumps_in_backup) { ['Last login: today', 'hac'] }
+
+      it 'restores only the real keys' do
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+        expect(restored_databases).to include('pe-hac')
+        expect(restored_databases).not_to include('pe-patching', 'pe-workflow', 'pe-inventory', 'pe-infra-assistant')
+      end
+    end
+
     context 'when none of the app database dumps is in the backup' do
       let(:dumps_in_backup) { [] }
 
