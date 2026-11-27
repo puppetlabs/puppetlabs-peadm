@@ -230,6 +230,24 @@ describe 'peadm::restore' do
       end
     end
 
+    context 'when the cluster configuration is loaded from the backup but the target pe_build is not a version' do
+      let(:target_pe_build) { "banner\n2025.5.0\n" }
+
+      it 'warns that the version could not be determined and restores no app database' do
+        allow_task('peadm::get_peadm_config').always_return({})
+        Tempfile.create(['peadm_config', '.json']) do |file|
+          file.write({ 'params' => { 'primary_host' => 'primary', 'primary_postgresql_host' => 'postgres' }, 'pe_version' => '2026.0.0' }.to_json)
+          file.flush
+          allow_download("#{recovery_dir}/peadm/peadm_config.json").return do |targets, _source, _destination, _params|
+            Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'path' => file.path }) })
+          end
+          expect_out_message.with_params(unknown_version)
+          expect(run_plan('peadm::restore', migration_params)).to be_ok
+        end
+        expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb'])
+      end
+    end
+
     context 'when the PE version is not reported' do
       let(:pe_version) { nil }
 

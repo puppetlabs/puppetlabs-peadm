@@ -162,9 +162,9 @@ plan peadm::restore (
   # Only restore an app database whose dump is in the backup (backups made
   # before PE-47071 have none) and which exists on the target. Both are checked
   # here, before any service is stopped, because the restore loop below drops
-  # schemas and fails on a missing database. They are skipped when none are
-  # selected: the dump probe would have no command to run, and the listing would
-  # go unused.
+  # schemas and fails on a missing database. The probe and the listing are skipped
+  # when none are selected: the probe would have no command to run, and the
+  # listing would go unused.
   if $selected_app_dbs.empty {
     $app_dbs_to_restore = []
     $app_dbs_requested = peadm::app_db_opts('9999.0.0').any |$key| { $recovery_opts[$key] == true }

@@ -11,9 +11,11 @@ describe 'peadm::app_db_secret_services' do
     is_expected.to run.and_return({ 'infra-assistant' => 'infra-assistant', 'patching' => 'patching-service', 'workflow' => 'workflow-service' })
   end
 
-  it 'only names services that peadm::secret_key_services lists' do
-    services = File.read(File.expand_path('../../functions/secret_key_services.pp', __dir__))
-    mapping.each_value { |service| expect(services).to include("'#{service}'") }
+  # every service in secret_key_services other than the two with their own handling must be mapped,
+  # or the keys of its database would silently be left out of migration and custom backups
+  it 'maps exactly the services of peadm::secret_key_services that have no handling of their own' do
+    services = call_function('peadm::secret_key_services')
+    expect(mapping.values).to match_array(services - ['console-services', 'orchestration-services'])
   end
 
   it 'only names options that peadm::app_db_opts can return' do
