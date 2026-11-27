@@ -10,7 +10,7 @@ describe 'peadm::restore' do
   let(:pe_version) { '2025.11.0' }
   let(:unknown_version) do
     'Warning: the PE version of the target could not be determined (/opt/puppetlabs/server/pe_build is missing, empty or not a version), ' \
-      'so the app databases are not restored'
+      'so the app databases are not restored separately'
   end
   # option keys of the app databases whose dump is present in the backup
   let(:dumps_in_backup) { ['hac', 'patching', 'infra-assistant', 'workflow', 'inventory', 'code-manager'] }
@@ -73,6 +73,12 @@ describe 'peadm::restore' do
   end
 
   context 'migration restore' do
+    it 'warns about nothing on a clean run' do
+      expect_out_message.with_params('Warning: not restoring the app databases : their dumps are not in the backup').not_be_called
+      expect_out_message.with_params('Warning: not restoring the app databases : they do not exist on the target').not_be_called
+      expect(run_plan('peadm::restore', migration_params)).to be_ok
+    end
+
     it 'restores every app database that is in the backup and exists for the version' do
       expect(run_plan('peadm::restore', migration_params)).to be_ok
       expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb', 'pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow', 'pe-inventory'])
@@ -99,7 +105,9 @@ describe 'peadm::restore' do
         expect(call_log.none? { |c| c.include?("-d 'pe-hac'") && c.include?('DROP SCHEMA public') }).to be true
         expect(restored_databases).to include('pe-workflow', 'pe-patching', 'pe-inventory')
         listing = call_log.index { |c| c.include?('psql -lqt') }
-        expect(listing).to be < call_log.index { |c| c.include?('systemctl stop pe-console-services') }
+        stop = call_log.index { |c| c.include?('systemctl stop pe-console-services') }
+        expect(listing).to be < stop
+        expect(call_log.index { |c| app_db_probe?(c) }).to be < stop
       end
     end
 
@@ -417,6 +425,7 @@ describe 'peadm::restore' do
       copy = secrets_command('workflow')
       expect(copy).to include("#{recovery_dir}/workflow/secrets/. /etc/puppetlabs/workflow-service/conf.d/secrets/")
       expect(copy).to include('--preserve=mode,timestamps')
+      expect(copy).to include('chown -R --reference=/etc/puppetlabs/workflow-service/conf.d/secrets /etc/puppetlabs/workflow-service/conf.d/secrets')
       expect(copy).to include('[ -d /etc/puppetlabs/workflow-service/conf.d/secrets ]')
       expect(copy).to include("[ -d #{recovery_dir}/workflow/secrets ]")
     end
@@ -428,6 +437,17 @@ describe 'peadm::restore' do
       first_restore = call_log.index { |c| c.include?('pg_restore') }
       expect(keys).to be > stop
       expect(keys).to be < first_restore
+    end
+
+    it 'restores the keys of only the selected app databases for a custom restore' do
+      only_workflow = { 'activity' => false, 'ca' => false, 'classifier' => false, 'code' => false, 'config' => false,
+                        'orchestrator' => false, 'puppetdb' => false, 'rbac' => false, 'code-manager' => false, 'hac' => false,
+                        'infra-assistant' => false, 'inventory' => false, 'patching' => false, 'workflow' => true }
+      params = { 'targets' => 'primary', 'input_file' => '/input/file.tar.gz', 'restore_type' => 'custom', 'restore' => only_workflow }
+      expect(run_plan('peadm::restore', params)).to be_ok
+      expect(secrets_command('workflow')).not_to be_nil
+      expect(secrets_command('patching')).to be_nil
+      expect(secrets_command('infra-assistant')).to be_nil
     end
 
     context 'when the keys cannot be put back' do

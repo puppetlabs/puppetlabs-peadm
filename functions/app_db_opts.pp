@@ -3,7 +3,7 @@
 # Backup and restore handle these databases generically: one `pg_dump` /
 # `pg_restore` per database, named `pe-<option>`. The list is derived from
 # `peadm::pe_db_names`, the version-gated source of truth for the PE databases,
-# so there is no second list of databases to keep in sync. A database added
+# so there is no second list of app databases to keep in sync. A database added
 # there still needs an option of the same name in `Peadm::Recovery_opts` and in
 # the `peadm::recovery_opts_*` and `peadm::migration_opts_default` functions,
 # which the spec for this function checks.

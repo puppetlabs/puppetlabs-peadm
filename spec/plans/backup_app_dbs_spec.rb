@@ -68,6 +68,11 @@ describe 'peadm::backup' do
   context 'migration backup' do
     let(:params) { { 'targets' => 'primary', 'backup_type' => 'migration' } }
 
+    it 'warns about nothing on a clean run' do
+      expect_out_message.with_params('Warning: not backing up the app databases : they do not exist on the primary').not_be_called
+      expect(run_plan('peadm::backup', params)).to be_ok
+    end
+
     it 'dumps every app database that exists on PE 2025.11' do
       expect(run_plan('peadm::backup', params)).to be_ok
       expect(dumped_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb', 'pe-inventory', 'pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow'])
@@ -257,6 +262,16 @@ describe 'peadm::backup' do
         expect(command).not_to be_nil, "no copy of the #{service} keys"
         expect(command).to include("#{backup_dir}/#{key}/secrets")
         expect(command).to include("if [ -d /etc/puppetlabs/#{service}/conf.d/secrets ]")
+      end
+    end
+
+    # the keys go into the backup directory, which the tarball step packs and deletes
+    it 'copies the keys before the backup directory is packed into the tarball' do
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok
+      tar = call_log.index { |c| c.include?('tar -czf') }
+      expect(tar).not_to be_nil
+      ['infra-assistant', 'patching-service', 'workflow-service'].each do |service|
+        expect(call_log.index(secrets_command(service))).to be < tar
       end
     end
 
