@@ -96,7 +96,8 @@ describe 'peadm::restore' do
     end
 
     context 'when an app database does not exist on the target' do
-      let(:existing_dbs) { ['pe-activity', 'pe-orchestrator', 'pe-rbac', 'pe-inventory', 'pe-patching', 'pe-infra-assistant', 'pe-workflow', 'postgres'] }
+      # a decoy that only contains a selected name must not count as that database
+      let(:existing_dbs) { ['pe-activity', 'pe-orchestrator', 'pe-rbac', 'pe-inventory', 'pe-patching', 'pe-infra-assistant', 'pe-workflow', 'pe-hac-old', 'xpe-hac', 'postgres'] }
 
       it 'skips it with a warning, before any service is stopped' do
         expect_out_message.with_params('Warning: not restoring the app databases hac: they do not exist on the target')
@@ -416,6 +417,16 @@ describe 'peadm::restore' do
       expect(secrets_command('patching')).to include('/etc/puppetlabs/patching-service/conf.d/secrets')
       expect(secrets_command('infra-assistant')).to include('/etc/puppetlabs/infra-assistant/conf.d/secrets')
       expect(secrets_command('hac')).to be_nil
+    end
+
+    it 'pairs each service directory with its own key directory' do
+      expect(run_plan('peadm::restore', migration_params)).to be_ok
+      { 'workflow' => 'workflow-service', 'patching' => 'patching-service' }.each do |key, service|
+        dest = "/etc/puppetlabs/#{service}/conf.d/secrets"
+        expected = "if [ -d #{recovery_dir}/#{key}/secrets ] && [ -d #{dest} ]; " \
+                   "then cp -r --preserve=mode,timestamps #{recovery_dir}/#{key}/secrets/. #{dest}/"
+        expect(secrets_command(key)).to include(expected)
+      end
     end
 
     # the copy must put the contents of the backed-up directory into the target directory, keep

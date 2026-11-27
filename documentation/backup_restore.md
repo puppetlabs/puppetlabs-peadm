@@ -16,7 +16,7 @@ If your PE installation is managed by PEADM, you can back up and restore PE usin
 
 **Important:** If your PE installation is not managed by PEADM, you cannot use the `peadm::backup` and `peadm::restore` plans. For information about converting to a PEADM-managed installation, see [Convert](https://github.com/puppetlabs/puppetlabs-peadm/blob/main/documentation/convert.md).  
 
-You can specify the type of backup or restore plan you want to use. There are two types:  
+You can specify the type of backup or restore plan you want to use. There are two types you choose between:  
 -	`recovery`: Use this type to create a full backup of your primary server, including data for all services. The recovery option allows you to restore your primary server and all services (including database services running on external servers) to the exact state they were in at the time of the backup.
 -	`custom`: Use this type when you want to back up and restore data for specific services.
 
@@ -86,7 +86,7 @@ The list of databases is derived from `peadm::pe_db_names`:
 
 - An option for a database that your PE version does not have, for example `"code-manager": true` on PE 2025.x, is ignored without a warning.
 - A database that your PE version has but that is not present on the primary is skipped with a warning.
-- On PE builds where the `config` scope of `puppet-backup` already contains the app databases (checked on PE 2026.1.0-rc3), a `custom` backup that keeps `config` selected, which is the default, has them twice, and a restore that selects both loads both. This is redundant but harmless. A `migration` backup does not select `config` by default, so the dumps described here are what carries these databases. Deselect an app database in `backup` if you do not want its dump.
+- On PE builds where the `config` scope of `puppet-backup` already contains the app databases (checked on PE 2026.1.0-rc3), a `custom` backup that keeps `config` selected, which is the default, has them twice, and a restore that selects both loads both, and the separate dump is loaded last and replaces what the `config` scope restored. This is redundant but harmless. A `migration` backup does not select `config` by default, so the dumps described here are what carries these databases. Deselect an app database in `backup` if you do not want its dump.
 - If the PE version cannot be determined (the file is missing or empty, or does not start with a version such as `2026.1.0`) and you asked for app databases, the plan warns that they are not dumped separately. With `config` selected, the `config` scope of `puppet-backup` may still contain them.
 - The secret keys of `infra-assistant`, `patching` and `workflow` are copied with their dumps, because they encrypt data in those databases and `puppet-backup` does not save them. If a service has no secrets directory on the primary, the backup warns and carries on without them.
 - These databases add to the backup size and time. To leave one out, set it to `false`, for example `"hac": false`. The example above does not list them, so it also backs up the app databases.
@@ -122,7 +122,7 @@ As with `backup`, with `restore_type` set to `custom` the options left out of th
 - The secret keys saved with the dumps of `infra-assistant`, `patching` and `workflow` are put back with them. If the backup has no keys for a database, or the target has no secrets directory for its service, the restore warns that the restored data may not be readable and carries on.
 - For the `custom` and `migration` types the plan reads the PE version from the target's cluster configuration, or from `/opt/puppetlabs/server/pe_build` on the primary if that configuration cannot be read, for example on a freshly rebuilt primary. The configuration saved in the backup describes the source cluster, so its PE version is never used. A pre-release or CI suffix on the target's version is handled as for a backup. If the target's version cannot be determined and app databases are still selected, the plan does not restore them separately and warns about it. With `config` selected, the `config` scope of `puppet-backup` may still restore them.
 - A dump from a newer PE release that the target's version has no database for is ignored without a warning.
-- The plan stops the console, nginx, pxp-agent, puppetserver, orchestration, puppet and puppetdb services before it restores the databases. It does not stop services that only use the app databases, such as the patching, workflow and infra-assistant services, if they run as separate units. Check that none is running against a database you are restoring, and make sure they are running again afterwards.
+- The plan stops the console, nginx, pxp-agent, puppetserver, orchestration, puppet and puppetdb services before it restores the databases. (A database-backed CA restore stops puppet and puppetserver earlier.) It does not stop services that only use the app databases, such as the patching, workflow and infra-assistant services, if they run as separate units. Check that none is running against a database you are restoring, and make sure they are running again afterwards.
 
 When you have created the JSON file specifying your custom restore options, run the `peadm::restore` plan, including the `--params` option and specifying the relevant filename (and file path if necessary). For example:
 ```

@@ -102,7 +102,8 @@ describe 'peadm::backup' do
     end
 
     context 'when an app database does not exist on the primary' do
-      let(:existing_dbs) { ['pe-activity', 'pe-orchestrator', 'pe-rbac', 'pe-hac', 'postgres'] }
+      # decoys that only contain a selected name must not count as that database
+      let(:existing_dbs) { ['pe-activity', 'pe-orchestrator', 'pe-rbac', 'pe-hac', 'pe-patching-old', 'xpe-workflow', 'postgres'] }
 
       it 'skips it with a warning instead of failing the backup' do
         expect_out_message.with_params('Warning: not backing up the app databases inventory, patching, infra-assistant, workflow: they do not exist on the primary')
@@ -262,6 +263,8 @@ describe 'peadm::backup' do
         expect(command).not_to be_nil, "no copy of the #{service} keys"
         expect(command).to include("#{backup_dir}/#{key}/secrets")
         expect(command).to include("if [ -d /etc/puppetlabs/#{service}/conf.d/secrets ]")
+        # each service's directory is paired with its own key's directory within one fragment
+        expect(command).to include("if [ -d /etc/puppetlabs/#{service}/conf.d/secrets ]; then cp -rp /etc/puppetlabs/#{service}/conf.d/secrets #{backup_dir}/#{key}/secrets; else echo #{key}; fi")
       end
     end
 
