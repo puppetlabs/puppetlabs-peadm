@@ -8,6 +8,8 @@ require 'spec_helper'
 describe 'peadm::backup' do
   include BoltSpec::Plans
 
+  # what the primary's bootstrap.cfg says about the CA storage
+  let(:ca_backend) { 'filesystem' }
   let(:pe_version) { '2025.11.0' }
   let(:call_log) { [] }
   # option keys whose service secrets directory is missing on the primary
@@ -34,7 +36,7 @@ describe 'peadm::backup' do
       command_targets[command] = targets.map(&:name)
       # report a filesystem-backed CA so the pe-ca handling stays out of the way
       stdout = if command.include?('database-storage-service')
-                 'filesystem'
+                 ca_backend
                elsif command.include?('; else echo ')
                  secrets_missing.join("\n")
                elsif command.include?('psql -lqt')
@@ -48,6 +50,19 @@ describe 'peadm::backup' do
 
   def dumped_databases
     call_log.grep(%r{pg_dump}).map { |c| c[%r{dbname=(pe-[a-z-]+)}, 1] }
+  end
+
+  context 'with a database-backed CA (PE-47558) and app databases' do
+    let(:ca_backend) { 'database' }
+
+    it 'dumps pe-ca once, next to the app databases' do
+      only_ca_and_apps = { 'ca' => true, 'config' => false, 'code' => false, 'activity' => false, 'classifier' => false,
+                           'orchestrator' => false, 'puppetdb' => false, 'rbac' => false,
+                           'code-manager' => false, 'hac' => true, 'infra-assistant' => false, 'inventory' => true,
+                           'patching' => false, 'workflow' => true }
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'custom', 'backup' => only_ca_and_apps })).to be_ok
+      expect(dumped_databases).to match_array(['pe-ca', 'pe-hac', 'pe-inventory', 'pe-workflow'])
+    end
   end
 
   context 'migration backup' do

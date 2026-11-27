@@ -96,4 +96,17 @@ describe 'peadm::app_db_opts' do
       newest_options.each { |option| expect(type_source).to include("'#{option}'") }
     end
   end
+
+  # The option sets must stay identical, or an option is undef in one of the recovery types
+  context 'option keys across the type and the opts functions' do
+    let(:type_keys) do
+      File.read(File.expand_path('../../types/recovery_opts.pp', __dir__)).scan(%r{^\s*'([a-z-]+)'\s*=>}).flatten.sort
+    end
+
+    ['recovery_opts_all', 'recovery_opts_default', 'migration_opts_default'].each do |name|
+      it "peadm::#{name} has exactly the keys of Peadm::Recovery_opts" do
+        expect(call_function("peadm::#{name}").keys.sort).to eq(type_keys)
+      end
+    end
+  end
 end
