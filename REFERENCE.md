@@ -46,6 +46,7 @@ primary_host vs replica_host) the node was passed as.
 * [`peadm::node_manager_yaml_location`](#peadm--node_manager_yaml_location)
 * [`peadm::oid`](#peadm--oid)
 * [`peadm::pe_db_names`](#peadm--pe_db_names)
+* [`peadm::pe_version_known`](#peadm--pe_version_known): Whether a PE version string can be used to decide which databases exist
 * [`peadm::plan_step`](#peadm--plan_step)
 * [`peadm::recovery_opts_all`](#peadm--recovery_opts_all)
 * [`peadm::recovery_opts_default`](#peadm--recovery_opts_default)
@@ -214,7 +215,7 @@ Returns: `Array[String]` The recovery option names, e.g. `['inventory', 'hac', '
 
 Data type: `Optional[String]`
 
-The PE version of the cluster, or undef (or an empty string, from an empty `pe_build` file) when it is unknown
+The PE version of the cluster, or undef when it is unknown (an empty or unparseable string counts as unknown, see `peadm::pe_version_known`)
 
 ### <a name="peadm--app_db_secret_services"></a>`peadm::app_db_secret_services`
 
@@ -1046,6 +1047,32 @@ Returns: `Array`
 Data type: `String`
 
 
+
+### <a name="peadm--pe_version_known"></a>`peadm::pe_version_known`
+
+Type: Puppet Language
+
+Backup and restore choose the app databases by PE version. A version that is
+missing (undef), empty (an empty `pe_build` file) or not of the form
+`X.Y.Z[suffix]` cannot be used for that, and is treated as unknown: the plans
+then warn instead of silently skipping the app databases. A CI or release
+candidate suffix (`2026.1.0-rc3-44-g4f2ca9f`) is fine.
+
+#### `peadm::pe_version_known(Optional[String] $pe_ver = undef)`
+
+Backup and restore choose the app databases by PE version. A version that is
+missing (undef), empty (an empty `pe_build` file) or not of the form
+`X.Y.Z[suffix]` cannot be used for that, and is treated as unknown: the plans
+then warn instead of silently skipping the app databases. A CI or release
+candidate suffix (`2026.1.0-rc3-44-g4f2ca9f`) is fine.
+
+Returns: `Boolean` `true` when the version starts with `X.Y.Z`
+
+##### `pe_ver`
+
+Data type: `Optional[String]`
+
+The PE version string, or undef
 
 ### <a name="peadm--plan_step"></a>`peadm::plan_step`
 

@@ -160,6 +160,15 @@ describe 'peadm::backup' do
     end
   end
 
+  context 'when the PE version is not a version number' do
+    let(:pe_version) { 'garbage' }
+
+    it 'warns that the version is not known' do
+      expect_out_message.with_params('Warning: the PE version is not known, so the app databases are not backed up')
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok
+    end
+  end
+
   # The "version not known" warning is only about app databases that were asked for
   context 'when the PE version is not reported' do
     let(:pe_version) { nil }

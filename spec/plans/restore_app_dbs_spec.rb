@@ -220,6 +220,16 @@ describe 'peadm::restore' do
       end
     end
 
+    context 'when the PE version is not a version number' do
+      let(:pe_version) { 'garbage' }
+
+      it 'warns that the version could not be determined and restores no app database' do
+        expect_out_message.with_params(unknown_version)
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+        expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb'])
+      end
+    end
+
     context 'when the PE version is not reported' do
       let(:pe_version) { nil }
 

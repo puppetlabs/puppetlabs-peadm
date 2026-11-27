@@ -168,7 +168,7 @@ plan peadm::restore (
   if $selected_app_dbs.empty {
     $app_dbs_to_restore = []
     $app_dbs_requested = peadm::app_db_opts('9999.0.0').any |$key| { $recovery_opts[$key] == true }
-    if $app_dbs_requested and ($target_pe_version =~ Undef or $target_pe_version == '') {
+    if $app_dbs_requested and !peadm::pe_version_known($target_pe_version) {
       out::message('Warning: the PE version of the target could not be determined (/opt/puppetlabs/server/pe_build is missing or unreadable), so the app databases are not restored')
     }
   } else {
