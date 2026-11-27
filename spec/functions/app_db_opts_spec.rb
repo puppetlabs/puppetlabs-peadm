@@ -25,6 +25,12 @@ describe 'peadm::app_db_opts' do
     is_expected.to run.with_params(nil).and_return([])
   end
 
+  ['2025.11.0.1', '2025.11.0 '].each do |version|
+    it "treats #{version.inspect} as 2025.11.0" do
+      is_expected.to run.with_params(version).and_return(['inventory', 'hac', 'patching', 'infra-assistant', 'workflow'])
+    end
+  end
+
   it 'ignores trailing lines after the version' do
     is_expected.to run.with_params("2025.11.0\nextra").and_return(['inventory', 'hac', 'patching', 'infra-assistant', 'workflow'])
   end
