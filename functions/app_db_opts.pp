@@ -36,7 +36,7 @@ function peadm::app_db_opts (
     'pe-ca',
   ]
 
-  $release = regsubst($pe_ver, /^(\d+\.\d+\.\d+).*$/, '\1')
+  $release = regsubst($pe_ver, /\A(\d+\.\d+\.\d+)(?m:.*)\z/, '\1')
 
   (peadm::pe_db_names($release) - $handled_elsewhere).map |$db| {
     regsubst($db, /^pe-/, '')

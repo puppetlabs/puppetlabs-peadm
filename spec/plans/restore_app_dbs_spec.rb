@@ -9,7 +9,7 @@ describe 'peadm::restore' do
 
   let(:pe_version) { '2025.11.0' }
   let(:unknown_version) do
-    'Warning: the PE version of the target could not be determined (/opt/puppetlabs/server/pe_build is missing or unreadable), ' \
+    'Warning: the PE version of the target could not be determined (/opt/puppetlabs/server/pe_build is missing, empty or not a version), ' \
       'so the app databases are not restored'
   end
   # option keys of the app databases whose dump is present in the backup

@@ -11,5 +11,5 @@
 function peadm::pe_version_known (
   Optional[String] $pe_ver = undef,
 ) >> Boolean {
-  $pe_ver =~ String and $pe_ver =~ /^\d+\.\d+\.\d+/
+  $pe_ver =~ String and $pe_ver =~ /\A\d+\.\d+\.\d+/
 }

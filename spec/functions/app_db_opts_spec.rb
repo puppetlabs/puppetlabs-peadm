@@ -25,8 +25,12 @@ describe 'peadm::app_db_opts' do
     is_expected.to run.with_params(nil).and_return([])
   end
 
+  it 'ignores trailing lines after the version' do
+    is_expected.to run.with_params("2025.11.0\nextra").and_return(['inventory', 'hac', 'patching', 'infra-assistant', 'workflow'])
+  end
+
   # A version that is not X.Y.Z would fall into pe_db_names' default branch and silently get only inventory
-  ['2025.11', 'v2025.11.0', ' 2025.11.0', 'garbage'].each do |version|
+  ['2025.11', 'v2025.11.0', ' 2025.11.0', 'garbage', "banner\n2025.11.0"].each do |version|
     it "returns no options for the unparseable version #{version.inspect}" do
       is_expected.to run.with_params(version).and_return([])
     end
