@@ -255,7 +255,8 @@ describe 'peadm::backup' do
     end
 
     it 'does not warn when every keys directory is there' do
-      ['', 'workflow', 'patching', 'infra-assistant', 'infra-assistant, patching, workflow'].each do |keys|
+      # every warning the plan could produce: any ordered selection of the three service keys
+      (0..3).flat_map { |n| ['infra-assistant', 'patching', 'workflow'].permutation(n).map { |keys| keys.join(', ') } }.each do |keys|
         expect_out_message.with_params(not_found_warning(keys)).not_be_called
       end
       expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok

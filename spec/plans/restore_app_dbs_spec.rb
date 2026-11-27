@@ -186,7 +186,9 @@ describe 'peadm::restore' do
     end
 
     context 'when the cluster configuration is loaded from the backup but the target reports its version' do
-      let(:target_pe_build) { "2025.11.0\n" }
+      # differs from both the backup (2026.0.0) and the default stubbed config version (2025.11.0),
+      # so the expectations below only hold if the target's pe_build was read
+      let(:target_pe_build) { "2025.5.0\n" }
 
       it 'restores the app databases of the target version, not of the backup' do
         allow_task('peadm::get_peadm_config').always_return({})
@@ -198,7 +200,8 @@ describe 'peadm::restore' do
           end
           expect(run_plan('peadm::restore', migration_params)).to be_ok
         end
-        expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb', 'pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow', 'pe-inventory'])
+        expect(call_log.any? { |c| c.include?('/opt/puppetlabs/server/pe_build') }).to be true
+        expect(restored_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb', 'pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-inventory'])
       end
 
       it 'does not read the target version when the cluster configuration was read' do
@@ -299,7 +302,8 @@ describe 'peadm::restore' do
 
   # config loaded from the backup: the target's own pe_build decides, for custom as for migration
   context 'custom restore when the cluster configuration is loaded from the backup' do
-    let(:target_pe_build) { "2025.11.0\n" }
+    # differs from the backup (2026.0.0) and the default stubbed config version (2025.11.0)
+    let(:target_pe_build) { "2025.5.0\n" }
 
     def restore_with_config_from_backup(type)
       allow_task('peadm::get_peadm_config').always_return({})
@@ -316,13 +320,15 @@ describe 'peadm::restore' do
 
     it 'restores the app databases of the target version' do
       restore_with_config_from_backup('custom')
-      expect(restored_databases).to include('pe-hac', 'pe-workflow')
-      expect(restored_databases).not_to include('pe-code-manager')
+      expect(call_log.any? { |c| c.include?('/opt/puppetlabs/server/pe_build') }).to be true
+      expect(restored_databases).to include('pe-hac', 'pe-infra-assistant')
+      expect(restored_databases).not_to include('pe-workflow', 'pe-code-manager')
     end
 
     ['recovery', 'recovery-db'].each do |type|
       it "does not read the target's pe_build for a #{type} restore" do
         restore_with_config_from_backup(type)
+        expect(call_log.size).to be > 1
         expect(call_log.none? { |c| c.include?('/opt/puppetlabs/server/pe_build') }).to be true
       end
     end
@@ -384,10 +390,21 @@ describe 'peadm::restore' do
     end
 
     it 'does not warn when the keys are put back' do
-      ['', 'workflow', 'patching', 'infra-assistant', 'infra-assistant, patching, workflow'].each do |keys|
+      # every warning the plan could produce: any ordered selection of the three service keys
+      (0..3).flat_map { |n| ['infra-assistant', 'patching', 'workflow'].permutation(n).map { |keys| keys.join(', ') } }.each do |keys|
         expect_out_message.with_params(not_restored_warning(keys)).not_be_called
       end
       expect(run_plan('peadm::restore', migration_params)).to be_ok
+    end
+
+    context 'when the database does not exist on the target' do
+      let(:existing_dbs) { ['pe-activity', 'pe-orchestrator', 'pe-rbac', 'pe-inventory', 'pe-patching', 'pe-infra-assistant', 'postgres'] }
+
+      it 'does not restore the keys of that database' do
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+        expect(secrets_command('patching')).not_to be_nil
+        expect(secrets_command('workflow')).to be_nil
+      end
     end
 
     context 'when the dump of a database is not in the backup' do

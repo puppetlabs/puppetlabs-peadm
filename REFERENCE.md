@@ -214,7 +214,7 @@ Returns: `Array[String]` The recovery option names, e.g. `['inventory', 'hac', '
 
 Data type: `Optional[String]`
 
-The PE version of the cluster, or undef when it is unknown
+The PE version of the cluster, or undef (or an empty string, from an empty `pe_build` file) when it is unknown
 
 ### <a name="peadm--app_db_secret_services"></a>`peadm::app_db_secret_services`
 

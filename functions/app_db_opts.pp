@@ -19,12 +19,12 @@
 # pre-release, so the suffix is dropped and the build is treated as the release
 # it leads up to: its databases are those of that release.
 #
-# @param pe_ver The PE version of the cluster, or undef when it is unknown
+# @param pe_ver The PE version of the cluster, or undef (or an empty string, from an empty `pe_build` file) when it is unknown
 # @return The recovery option names, e.g. `['inventory', 'hac', 'patching']`. Empty when the version is unknown.
 function peadm::app_db_opts (
   Optional[String] $pe_ver = undef,
 ) >> Array[String] {
-  if $pe_ver =~ Undef {
+  if $pe_ver =~ Undef or $pe_ver == '' {
     return([])
   }
 

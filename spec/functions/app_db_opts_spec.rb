@@ -25,6 +25,11 @@ describe 'peadm::app_db_opts' do
     is_expected.to run.with_params(nil).and_return([])
   end
 
+  # An empty pe_build file makes peadm::get_peadm_config report '' as the version.
+  it 'returns no options when the PE version is an empty string' do
+    is_expected.to run.with_params('').and_return([])
+  end
+
   it 'returns only inventory for PE versions older than 2023.8' do
     is_expected.to run.with_params('2021.7.9').and_return(['inventory'])
   end
