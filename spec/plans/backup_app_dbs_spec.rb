@@ -130,7 +130,7 @@ describe 'peadm::backup' do
       let(:pe_version) { nil }
 
       it 'dumps only the original four databases, saying why the app databases are left out' do
-        expect_out_message.with_params('Warning: the PE version is not known, so the app databases are not backed up')
+        expect_out_message.with_params('Warning: the PE version is not known, so the app databases are not dumped separately')
         expect(run_plan('peadm::backup', params)).to be_ok
         expect(dumped_databases).to match_array(['pe-orchestrator', 'pe-activity', 'pe-rbac', 'pe-puppetdb'])
         expect(call_log.none? { |c| c.include?('psql -lqt') }).to be true
@@ -170,7 +170,7 @@ describe 'peadm::backup' do
     let(:pe_version) { '' }
 
     it 'warns that the version is not known' do
-      expect_out_message.with_params('Warning: the PE version is not known, so the app databases are not backed up')
+      expect_out_message.with_params('Warning: the PE version is not known, so the app databases are not dumped separately')
       expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok
     end
   end
@@ -179,7 +179,7 @@ describe 'peadm::backup' do
     let(:pe_version) { 'garbage' }
 
     it 'warns that the version is not known' do
-      expect_out_message.with_params('Warning: the PE version is not known, so the app databases are not backed up')
+      expect_out_message.with_params('Warning: the PE version is not known, so the app databases are not dumped separately')
       expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'migration' })).to be_ok
     end
   end
@@ -187,7 +187,7 @@ describe 'peadm::backup' do
   # The "version not known" warning is only about app databases that were asked for
   context 'when the PE version is not reported' do
     let(:pe_version) { nil }
-    let(:unknown_version) { 'Warning: the PE version is not known, so the app databases are not backed up' }
+    let(:unknown_version) { 'Warning: the PE version is not known, so the app databases are not dumped separately' }
 
     it 'does not warn a custom backup that turned every app database off' do
       none = { 'activity' => true, 'ca' => false, 'classifier' => false, 'code' => false, 'config' => false,
@@ -307,7 +307,21 @@ describe 'peadm::backup' do
 
     it 'does not copy any for a recovery backup beyond the ones it already copies' do
       expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'recovery' })).to be_ok
-      expect(call_log.none? { |c| c.include?("#{backup_dir}/workflow/secrets") }).to be true
+      expect(call_log.none? { |c| c.match?(%r{#{backup_dir}/(infra-assistant|patching|workflow)/secrets}) }).to be true
+    end
+  end
+
+  context 'when every selected app database is missing on the primary' do
+    let(:existing_dbs) { ['postgres'] }
+
+    it 'dumps nothing for them, copies no keys and warns' do
+      only_hac = { 'activity' => false, 'ca' => false, 'classifier' => false, 'code' => false, 'config' => false,
+                   'orchestrator' => false, 'puppetdb' => false, 'rbac' => false, 'code-manager' => false, 'hac' => true,
+                   'infra-assistant' => false, 'inventory' => false, 'patching' => false, 'workflow' => false }
+      expect_out_message.with_params('Warning: not backing up the app databases hac: they do not exist on the primary')
+      expect(run_plan('peadm::backup', { 'targets' => 'primary', 'backup_type' => 'custom', 'backup' => only_hac })).to be_ok
+      expect(dumped_databases).to eq([])
+      expect(call_log.none? { |c| c.include?('conf.d/secrets') }).to be true
     end
   end
 
