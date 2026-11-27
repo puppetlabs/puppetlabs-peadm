@@ -382,6 +382,17 @@ describe 'peadm::restore' do
       expect(secrets_command('hac')).to be_nil
     end
 
+    # the copy must put the contents of the backed-up directory into the target directory, keep
+    # modes and timestamps, and be skipped (with a warning) when either directory is missing
+    it 'copies the contents of the keys directory and only when both directories exist' do
+      expect(run_plan('peadm::restore', migration_params)).to be_ok
+      copy = secrets_command('workflow')
+      expect(copy).to include("#{recovery_dir}/workflow/secrets/. /etc/puppetlabs/workflow-service/conf.d/secrets/")
+      expect(copy).to include('--preserve=mode,timestamps')
+      expect(copy).to include('[ -d /etc/puppetlabs/workflow-service/conf.d/secrets ]')
+      expect(copy).to include("[ -d #{recovery_dir}/workflow/secrets ]")
+    end
+
     it 'restores them after the services are stopped and before the databases are restored' do
       expect(run_plan('peadm::restore', migration_params)).to be_ok
       stop = call_log.index { |c| c.include?('systemctl stop pe-console-services') }
