@@ -121,7 +121,8 @@ Supported use cases:
 1: Adding a replica to an existing primary.
 2: The existing replica is broken, we have a fresh new VM we want to provision the replica to.
 * [`peadm::backup`](#peadm--backup): Backup puppet primary configuration
-* [`peadm::backup_ca`](#peadm--backup_ca)
+* [`peadm::backup_ca`](#peadm--backup_ca): Back up a primary's CA and SSL certificates (puppet-backup's certs
+scope) to an archive that peadm::restore_ca can restore.
 * [`peadm::convert`](#peadm--convert): Convert an existing PE cluster to a PEAdm-managed cluster
 * [`peadm::install`](#peadm--install): Install a new PE cluster
 * [`peadm::migrate`](#peadm--migrate): Migrate a PE installation to new host(s)
@@ -145,6 +146,8 @@ Supported use cases:
 * `peadm::subplans::modify_certificate`
 * `peadm::subplans::prepare_agent`
 * `peadm::uninstall`: Single-entry-point plan for uninstalling Puppet Enterprise
+* `peadm::util::ca_backend`: Report where a primary's CA keeps its state: 'database' (the pe-ca
+database) or 'filesystem'.
 * `peadm::util::check_installer_source`: Check that a PE installer can be fetched the same way a later
 install or upgrade will fetch it, so a bad URL or missing network access
 fails the plan before anything has been changed.
@@ -2191,7 +2194,8 @@ Default value: `'/tmp'`
 
 ### <a name="peadm--backup_ca"></a>`peadm::backup_ca`
 
-The peadm::backup_ca class.
+Back up a primary's CA and SSL certificates (puppet-backup's certs
+scope) to an archive that peadm::restore_ca can restore.
 
 #### Parameters
 
@@ -2204,13 +2208,16 @@ The following parameters are available in the `peadm::backup_ca` plan:
 
 Data type: `Peadm::SingleTargetSpec`
 
-
+The primary server whose CA is backed up.
 
 ##### <a name="-peadm--backup_ca--output_directory"></a>`output_directory`
 
 Data type: `Optional[Stdlib::Unixpath]`
 
-
+An absolute path to an existing directory on the target. The plan creates a
+new `pe-backup-<timestamp>` folder inside it, which fails if that folder
+already exists. On a database-backed CA the pe-postgres user must be able
+to traverse this directory and its parents.
 
 Default value: `'/tmp'`
 

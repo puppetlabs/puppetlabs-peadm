@@ -22,7 +22,7 @@ Optionally, "output_directory" can be specified to change the location of the ba
 bolt plan run peadm::backup_ca target=primary.example.com output_directory=/custompath
 ```
 
-On a primary whose CA is stored in the database (for example PE 2025.12.2, 2026.0.1 and 2026.0.2), the plan first runs `puppetserver ca storage --export`, so the CA files in the backup (signed certificates and serial number) match the CA database.
+On a primary whose CA is stored in the database (for example PE 2025.12.2, 2026.0.1 and 2026.0.2), the plan first runs `puppetserver ca storage --export`, so the CA files in the backup (signed certificates and serial number) match the CA database. The plan reads `/etc/puppetlabs/puppetserver/bootstrap.cfg` to tell where the CA is stored, and fails before exporting or backing up anything if it can't (the new, empty `pe-backup-<timestamp>` folder is left behind).
 
 ### Restore
 
@@ -31,6 +31,8 @@ First copy the backup file, as root, to the primary you are restoring. Put it in
 ```bash
 bolt plan run peadm::restore_ca target=primary2.example.com file_path=/root/ca_backup.tgz
 ```
+
+> **Known issue (PE-49005):** if the backup came from a primary whose CA is stored in the database, restore it only onto that same primary. Restoring it onto a different primary whose CA is also stored in the database fails during `puppet infrastructure configure` with "Cannot sign offline with the CA database's signer", and leaves that primary with most PE services stopped.
 
 Restore will stop PE services, restore the CA, and then start the PE services. This can take a few minutes.
 

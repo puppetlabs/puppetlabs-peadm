@@ -80,14 +80,35 @@ describe 'peadm::backup_ca' do
   it 'stops before backing up when the CA export fails' do
     result, call_log = run_with_ca_backend('database', fail_on: 'ca storage --export')
     expect(result).not_to be_ok
+    expect(result.value.kind).to eq('bolt/run-failure')
+    expect(call_log).to include(ca_export)
     expect(call_log).not_to include(certs_backup)
   end
 
-  # A failed mkdir (folder already exists, perhaps planted) must stop the plan.
-  it 'stops before backing up when the backup directory cannot be created' do
-    result, call_log = run_with_ca_backend('filesystem', fail_on: 'mkdir -m 0711')
+  # A failed mkdir (folder already exists, perhaps planted, or output_directory
+  # missing) must stop the plan before it touches the CA.
+  it 'stops before checking or exporting the CA when the backup directory cannot be created' do
+    result, call_log = run_with_ca_backend('database', fail_on: 'mkdir -m 0711')
     expect(result).not_to be_ok
-    expect(call_log).not_to include(certs_backup)
+    expect(result.value.kind).to eq('bolt/run-failure')
+    expect(call_log).to eq([make_dir])
+  end
+
+  # The plan must not return the path of an archive that was never written.
+  it 'fails when puppet-backup fails' do
+    result, call_log = run_with_ca_backend('database', fail_on: 'puppet-backup create')
+    expect(result).not_to be_ok
+    expect(result.value.kind).to eq('bolt/run-failure')
+    expect(call_log.last).to eq(certs_backup)
+  end
+
+  # peadm::util::ca_backend fails closed; backup_ca must not fall back to a
+  # filesystem backup when the backend can't be determined.
+  it 'stops before backing up when the CA backend cannot be determined' do
+    result, call_log = run_with_ca_backend("Welcome\ndatabase")
+    expect(result).not_to be_ok
+    expect(result.value.kind).to eq('peadm/ca-backend-unknown')
+    expect(call_log).not_to include(ca_export, certs_backup)
   end
 
   # A relative path (or a Windows path, which is relative on a Linux primary)
