@@ -21,9 +21,9 @@ describe 'peadm::migrate' do
   # cluster-error test, so that check never fails by accident.
   let(:cluster_data) { { 'pe_version' => pe_version, 'params' => { 'primary_host' => old_primary_host } } }
 
-  # $old_pe_conf: populated from the SECOND run_task('peadm::get_peadm_config',
-  # ...) call (migrate.pp line ~85), used to build $node_types / drive the
-  # $nodes_to_purge reduction (lines ~102-123). Deliberately mocked as a
+  # $old_peadm_config: populated from the SECOND run_task('peadm::get_peadm_config',
+  # ...) call, used to build $node_types / drive the
+  # $nodes_to_purge reduction. Deliberately mocked as a
   # payload *separate* from cluster_data (see stub_get_peadm_config! below)
   # so the purge tests can freely set primary/replica/pg hosts to empty
   # without breaking the unrelated architecture assertion on $cluster.
@@ -42,22 +42,17 @@ describe 'peadm::migrate' do
   let(:suite_license_path) { '/etc/puppetlabs/suite-license.lic' }
   let(:new_primary_host) { 'new_primary' }
   let(:backup_path) { '/tmp/mock-backup.tar.gz' }
-  # A real file that exists on disk. upload_file() insists the source file
-  # actually exists (Puppet::FileSystem.exist?) before handing off to the
-  # mock executor, so the fake path produced by the default download stub
-  # (which does not create a real file) would blow up here. Reusing this
-  # fixture -- already used the same way in restore_spec.rb -- sidesteps
-  # that without resorting to the Pathname/Tempfile double dance used
-  # elsewhere in this repo for *uploads* of freshly-written local files.
-  # A throwaway stand-in for the backup Bolt downloads from the old primary:
-  # the plan deletes it after a successful migration.
+  # A throwaway stand-in for the backup Bolt downloads from the old primary. It
+  # is a real file because upload_file() insists the source file exists
+  # (Puppet::FileSystem.exist?) before handing off to the mock executor. The
+  # plan deletes it after a successful migration.
   let(:download_dir) { Dir.mktmpdir('pe48753') }
   let(:downloaded_backup_path) { File.join(download_dir, 'mock-backup.tar.gz').tap { |path| File.write(path, 'backup') } }
 
   after(:each) { FileUtils.rm_rf(download_dir) }
 
   # peadm::get_peadm_config is called twice on (effectively) the same
-  # certname: once for $cluster, once for $old_pe_conf. return_for_targets
+  # certname: once for $cluster, once for $old_peadm_config. return_for_targets
   # can't tell those two calls apart (same target name both times), so we
   # key the response off call order instead.
   def stub_get_peadm_config!
@@ -169,6 +164,17 @@ describe 'peadm::migrate' do
     matcher.define_singleton_method(:to_str) { "message-containing-#{text}" }
     matcher.define_singleton_method(:==) { |message| message.to_s.include?(text) }
     matcher
+  end
+
+  # A failed command as Bolt reports it: the error message only gives the exit
+  # code, and the command's own output is in the result's value.
+  def expect_failing_command(command, stderr)
+    expect_command(command).return do |targets:, **_kwargs|
+      Bolt::ResultSet.new(targets.map do |t|
+        Bolt::Result.for_command(t, { 'stdout' => '', 'stderr' => stderr, 'merged_output' => stderr, 'exit_code' => 1 },
+                                 'command', command, [])
+      end)
+    end
   end
 
   def base_params
@@ -365,6 +371,22 @@ describe 'peadm::migrate' do
       expect_check(upgrade_name, "https://s3.amazonaws.com/pe-builds/released/2023.8.10/#{upgrade_name}", [new_primary_host])
 
       expect(run_plan('peadm::migrate', upgrade_params)).to be_ok
+    end
+
+    # peadm::upgrade downloads the upgrade installer on every new host in direct
+    # mode, so each of them must be checked, not only the primary.
+    it 'checks the upgrade installer on every new host' do
+      stub_full_flow!
+      expect_check(install_name, "https://s3.amazonaws.com/pe-builds/released/2019.8.12/#{install_name}", [new_primary_host])
+      expect_check(
+        upgrade_name,
+        "https://s3.amazonaws.com/pe-builds/released/2023.8.10/#{upgrade_name}",
+        [new_primary_host, 'new_replica', 'new_pg_primary', 'new_pg_replica'],
+      )
+
+      params = upgrade_params.merge('replica_host' => 'new_replica', 'primary_postgresql_host' => 'new_pg_primary',
+                                    'replica_postgresql_host' => 'new_pg_replica')
+      expect(run_plan('peadm::migrate', params)).to be_ok
     end
 
     it 'checks a custom installer source in bolthost mode' do
@@ -930,6 +952,8 @@ describe 'peadm::migrate' do
     def expect_install_pe_conf_data(expected)
       expect_plan('peadm::install').be_called_times(1).return do |params:, **_kwargs|
         expect(params['pe_conf_data']).to eq(expected)
+        # migrate always turns Code Manager on, with or without an r10k remote.
+        expect(params['code_manager_auto_configure']).to eq(true)
         Bolt::PlanResult.new({}, 'success')
       end
     end
@@ -952,17 +976,6 @@ describe 'peadm::migrate' do
       yield local_key
     ensure
       FileUtils.remove_entry(dir)
-    end
-
-    # A failed command as Bolt reports it: the error message only gives the exit
-    # code, and the command's own output is in the result's value.
-    def expect_failing_command(command, stderr)
-      expect_command(command).return do |targets:, **_kwargs|
-        Bolt::ResultSet.new(targets.map do |t|
-          Bolt::Result.for_command(t, { 'stdout' => '', 'stderr' => stderr, 'merged_output' => stderr, 'exit_code' => 1 },
-                                   'command', command, [])
-        end)
-      end
     end
 
     it "installs the new primary with the old PE Master's r10k settings, without printing them" do
@@ -1008,9 +1021,9 @@ describe 'peadm::migrate' do
       expect(run_plan('peadm::migrate', base_params)).to be_ok
     end
 
-    # The plan now reads the old pe.conf before the backup, and get_peadm_config's
-    # result is named $old_peadm_config: the password and version must still
-    # reach install and restore.
+    # The plan reads the old pe.conf before the backup, and get_peadm_config's
+    # result is named $old_peadm_config: the password and version must reach
+    # install and restore.
     it "still passes the old primary's console password and PE version to install and restore" do
       stub_full_flow!
       stub_pe_conf_read!({ 'console_admin_password' => 'OLD-PW' }.to_json)
@@ -1127,9 +1140,9 @@ describe 'peadm::migrate' do
       end
     end
 
-    # File.delete raises a plain Errno error, which catch_errors does not catch,
-    # so a failed delete of the local copy used to end the plan with a raw
-    # bolt/pal-error instead of the documented error.
+    # file::delete raises a plain Errno error, which catch_errors does not catch,
+    # so the plan must not use it: a failed delete of the local copy has to give
+    # the documented error, not a raw bolt/pal-error.
     it 'stops before the backup, naming the local copy, when it cannot be deleted after the key is copied' do
       stub_full_flow!
       stub_code_manager_config!('r10k_remote' => remote, 'r10k_private_key' => key_path)
@@ -1232,7 +1245,7 @@ describe 'peadm::migrate' do
       expect(result.value.msg).to eq(
         "These Code Manager settings on #{old_primary_host} have values of the wrong type: " \
         "#{prefix}r10k_private_key in the PE Master node group (expected an absolute file path with no '..'), " \
-        "#{prefix}r10k_known_hosts in /etc/puppetlabs/enterprise/conf.d/pe.conf (expected an array of hashes, each with a name, type and key), " \
+        "#{prefix}r10k_known_hosts in /etc/puppetlabs/enterprise/conf.d/pe.conf (expected an array of hashes, each with a name, type and key, all non-empty text), " \
         "#{prefix}r10k_git_provider in the PE Master node group (expected 'rugged' or 'shellgit'). " \
         "Nothing has been changed: fix them on #{old_primary_host}, then run peadm::migrate again.",
       )
@@ -1319,14 +1332,28 @@ describe 'peadm::migrate' do
   describe 'migration backup copies' do
     let(:remote_cleanup) { 'rm -rf /tmp/mock-backup.tar.gz /tmp/mock-backup' }
 
-    it 'says where each copy is as soon as they are made' do
+    it 'says where each copy is, and where restore unpacks the last one, before the backup is uploaded' do
       stub_full_flow!
       expect_out_message.with_params(message_containing(
         "The migration backup holds PE secrets. Copies: #{old_primary_host}:#{backup_path}, " \
-        "this machine:#{downloaded_backup_path}, #{new_primary_host}:/tmp/mock-backup.tar.gz",
+        "this machine:#{downloaded_backup_path}, #{new_primary_host}:/tmp/mock-backup.tar.gz. " \
+        'If the migration succeeds, the last two are deleted unless keep_backup is true. ' \
+        "peadm::restore also unpacks the last one to #{new_primary_host}:/tmp/mock-backup, which is deleted with it.",
       ))
 
       expect(run_plan('peadm::migrate', base_params)).to be_ok
+    end
+
+    it 'has already said where the copies are when the upload fails, and deletes nothing' do
+      stub_full_flow!
+      expect_out_message.with_params(message_containing("Copies: #{old_primary_host}:#{backup_path}, this machine:#{downloaded_backup_path}"))
+      expect_upload(downloaded_backup_path).error_with('msg' => 'No space left on device', 'kind' => 'bolt/file-transfer-error')
+      expect_command(remote_cleanup).not_be_called
+
+      result = run_plan('peadm::migrate', base_params)
+
+      expect(result).not_to be_ok
+      expect(File).to exist(downloaded_backup_path)
     end
 
     # CI passes each host as a one-element list, which SingleTargetSpec allows.
@@ -1363,7 +1390,8 @@ describe 'peadm::migrate' do
       expect_command(remote_cleanup).not_be_called
       expect_out_message.with_params(message_containing(
         "Kept the migration backup copies, as keep_backup is true: #{old_primary_host}:#{backup_path}, " \
-        "this machine:#{downloaded_backup_path}, #{new_primary_host}:/tmp/mock-backup.tar.gz",
+        "this machine:#{downloaded_backup_path}, #{new_primary_host}:/tmp/mock-backup.tar.gz, " \
+        "and the copy that peadm::restore unpacked to #{new_primary_host}:/tmp/mock-backup.",
       ))
 
       expect(run_plan('peadm::migrate', base_params.merge('keep_backup' => true))).to be_ok
@@ -1377,6 +1405,36 @@ describe 'peadm::migrate' do
 
       expect(run_plan('peadm::migrate', base_params)).not_to be_ok
       expect(File).to exist(downloaded_backup_path)
+    end
+
+    # The copies are only deleted once the whole migration has succeeded, so a
+    # failure in any later step must leave them for a retry.
+    {
+      'peadm::upgrade' => { 'upgrade_version' => '2023.8.10' },
+      'peadm::add_replica' => { 'replica_host' => 'new_replica' },
+      'peadm::add_database' => { 'primary_postgresql_host' => 'new_pg_primary' },
+    }.each do |failing_plan, extra_params|
+      it "deletes nothing when #{failing_plan} fails" do
+        stub_full_flow!
+        allow_plan(failing_plan).error_with('msg' => "#{failing_plan} failed", 'kind' => 'peadm/test')
+        expect_command(remote_cleanup).not_be_called
+
+        expect(run_plan('peadm::migrate', base_params.merge(extra_params))).not_to be_ok
+        expect(File).to exist(downloaded_backup_path)
+      end
+    end
+
+    it 'gives the output of a failed cleanup on the new primary' do
+      stub_full_flow!
+      expect_failing_command(remote_cleanup, "rm: cannot remove '/tmp/mock-backup': Device or resource busy\n")
+
+      result = run_plan('peadm::migrate', base_params)
+
+      expect(result.value.kind).to eq('peadm/backup-cleanup-failed')
+      expect(result.value.msg).to include(
+        "#{new_primary_host}:/tmp/mock-backup.tar.gz and /tmp/mock-backup " \
+        "(The command failed with exit code 1: rm: cannot remove '/tmp/mock-backup': Device or resource busy)",
+      )
     end
 
     it 'fails, naming what is left, when a copy on the new primary cannot be deleted' do
@@ -1406,9 +1464,9 @@ describe 'peadm::migrate' do
       expect(run_plan('peadm::migrate', base_params)).to be_ok
     end
 
-    # File.delete raises a plain Errno error, which catch_errors does not catch.
-    # The failed delete used to end the plan with a raw bolt/pal-error, before the
-    # copies on the new primary were deleted and the old primary's was reported.
+    # file::delete raises a plain Errno error, which catch_errors does not catch.
+    # A failed delete here must not end the plan with a raw bolt/pal-error before
+    # the copies on the new primary are deleted and the old primary's is reported.
     context 'when the copy on this machine cannot be deleted' do
       before(:each) do
         allow(File).to receive(:delete).and_call_original

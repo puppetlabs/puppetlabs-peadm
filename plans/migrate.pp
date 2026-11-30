@@ -187,7 +187,8 @@ plan peadm::migrate (
   # settings and copy the deploy key across. This is done before the backup,
   # so if it stops the plan, nothing has been backed up or installed. Messages
   # never print the remote URL, known hosts or git provider (an r10k remote URL
-  # can hold a credential); only a failed key copy names the key's path.
+  # can hold a credential); only a failed key copy, or a failed delete of its
+  # local copy, names the key's path.
   $old_primary_target = get_targets($old_primary_host)[0]
   # For messages: the hosts may be given as one-element lists, which would
   # print with brackets.
@@ -196,8 +197,10 @@ plan peadm::migrate (
   $old_primary_pe_conf = peadm::get_pe_conf($old_primary_target)
   $code_manager_types = {
     'r10k_remote'       => String[1],
-    # A file under /, with no '..' segment: the plan downloads, uploads and
-    # chmods this path as root.
+    # A file under /, with no '..' segment. The key may live anywhere, so the path
+    # is not confined to a directory: the plan downloads this file as root from
+    # the old primary, and uploads and chmods it as root at the same path on the
+    # new primary, replacing what is there.
     'r10k_private_key'  => Pattern[/\A(?!.*\/\.\.(?:\/|\z))\/[^\0\n]*[^\/\0\n]\z/],
     'r10k_known_hosts'  => Array[Hash],
     'r10k_git_provider' => Enum['rugged', 'shellgit'],
@@ -205,7 +208,7 @@ plan peadm::migrate (
   $code_manager_expected = {
     'r10k_remote'       => 'a non-empty string',
     'r10k_private_key'  => "an absolute file path with no '..'",
-    'r10k_known_hosts'  => 'an array of hashes, each with a name, type and key',
+    'r10k_known_hosts'  => 'an array of hashes, each with a name, type and key, all non-empty text',
     'r10k_git_provider' => "'rugged' or 'shellgit'",
   }
   $code_manager_read = run_task('peadm::get_code_manager_config', $old_primary_target, '_catch_errors' => true).first
@@ -285,8 +288,7 @@ plan peadm::migrate (
         true    => run_command("chmod 0600 ${shellquote($deploy_key)}", $new_primary_host, '_catch_errors' => true).first,
         default => $key_upload,
       }
-      # Not file::delete, nor catch_errors around it: file::delete raises a plain
-      # Ruby error, which catch_errors does not catch.
+      # See peadm::delete_local_file for why this is not file::delete.
       $key_local_error = peadm::delete_local_file($key_download['path'])
     } else {
       $key_copy = $key_download
@@ -331,15 +333,17 @@ plan peadm::migrate (
   # Where peadm::restore unpacks it.
   $remote_backup_directory = "/tmp/${basename($backup_filename, '.tar.gz')}"
 
-  upload_file($download_path, $remote_backup_path, $new_primary_host)
-
-  # Say where every copy of the backup is now, so the output has it even if a
-  # later step fails. Nothing is deleted then (PE-48753).
+  # Say where every copy of the backup is, before the upload and the restore, so
+  # the output has it even if either fails. Nothing is deleted then (PE-48753).
   $backup_copies = "${old_primary_name}:${backup_file['path']}, this machine:${download_path}, ${new_primary_name}:${remote_backup_path}"
+  $unpacked_copy = "${new_primary_name}:${remote_backup_directory}"
   out::message(@("MSG"/L))
     The migration backup holds PE secrets. Copies: ${backup_copies}. \
-    If the migration succeeds, the last two are deleted unless keep_backup is true.
+    If the migration succeeds, the last two are deleted unless keep_backup is true. \
+    peadm::restore also unpacks the last one to ${unpacked_copy}, which is deleted with it.
     |- MSG
+
+  upload_file($download_path, $remote_backup_path, $new_primary_host)
 
   $old_primary_password = $old_primary_pe_conf['console_admin_password']
   $old_peadm_config = run_task('peadm::get_peadm_config', $old_primary_target).first.value
@@ -515,14 +519,14 @@ plan peadm::migrate (
   # The old primary's copy is the operator's to keep or delete.
   if $keep_backup {
     out::message(@("MSG"/L))
-      Kept the migration backup copies, as keep_backup is true: ${backup_copies}. \
+      Kept the migration backup copies, as keep_backup is true: ${backup_copies}, \
+      and the copy that peadm::restore unpacked to ${unpacked_copy}. \
       They hold PE secrets: delete them once you no longer need them.
       |- MSG
   } else {
-    # Not file::delete, nor catch_errors around it: file::delete raises a plain
-    # Ruby error, which catch_errors does not catch. That would end the plan
-    # here, before the new primary's copies are deleted and the old primary's
-    # is reported.
+    # See peadm::delete_local_file for why this is not file::delete. A failure
+    # is reported below, after the new primary's copies are deleted and the old
+    # primary's is named.
     $local_cleanup_error = peadm::delete_local_file($download_path)
     if $local_cleanup_error {
       $local_cleanup_failure = ["this machine:${download_path} (${local_cleanup_error})"]
