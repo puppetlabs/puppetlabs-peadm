@@ -50,10 +50,11 @@
 # @param keep_backup
 #   The migration backup holds PE secrets. It is downloaded to the Bolt
 #   project's downloads/backup directory and uploaded to /tmp on the new
-#   primary, where it is also unpacked. When the migration succeeds, those
-#   copies are deleted unless this is true. The old primary's copy is always
-#   kept, and the plan says where it is. If the migration fails, nothing is
-#   deleted.
+#   primary, where peadm::restore also unpacks it and removes the unpacked
+#   directory itself when it succeeds. When the migration succeeds, the
+#   copies on this machine and the new primary are deleted unless this is
+#   true. The old primary's copy is always kept, and the plan says where it
+#   is. If the migration fails, nothing is deleted.
 plan peadm::migrate (
   Peadm::SingleTargetSpec $old_primary_host,
   Peadm::SingleTargetSpec $new_primary_host,
@@ -325,6 +326,13 @@ plan peadm::migrate (
       backup_type => 'migration',
   })
 
+  # Say where the backup is as soon as it exists, so the output has it even if
+  # the download fails.
+  out::message(@("MSG"/L))
+    The migration backup holds PE secrets. It is at ${old_primary_name}:${backup_file['path']}. \
+    If the migration fails, nothing is deleted.
+    |- MSG
+
   $download_results = download_file($backup_file['path'], 'backup', $old_primary_host)
   $download_path = $download_results[0]['path']
 
@@ -340,7 +348,8 @@ plan peadm::migrate (
   out::message(@("MSG"/L))
     The migration backup holds PE secrets. Copies: ${backup_copies}. \
     If the migration succeeds, the last two are deleted unless keep_backup is true. \
-    peadm::restore also unpacks the last one to ${unpacked_copy}, which is deleted with it.
+    peadm::restore unpacks the last one to ${unpacked_copy} and removes that directory itself \
+    when it succeeds; if it fails, delete the directory yourself.
     |- MSG
 
   upload_file($download_path, $remote_backup_path, $new_primary_host)
@@ -519,8 +528,7 @@ plan peadm::migrate (
   # The old primary's copy is the operator's to keep or delete.
   if $keep_backup {
     out::message(@("MSG"/L))
-      Kept the migration backup copies, as keep_backup is true: ${backup_copies}, \
-      and the copy that peadm::restore unpacked to ${unpacked_copy}. \
+      Kept the migration backup copies, as keep_backup is true: ${backup_copies}. \
       They hold PE secrets: delete them once you no longer need them.
       |- MSG
   } else {

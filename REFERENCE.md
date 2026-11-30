@@ -2788,10 +2788,11 @@ Data type: `Boolean`
 
 The migration backup holds PE secrets. It is downloaded to the Bolt
 project's downloads/backup directory and uploaded to /tmp on the new
-primary, where it is also unpacked. When the migration succeeds, those
-copies are deleted unless this is true. The old primary's copy is always
-kept, and the plan says where it is. If the migration fails, nothing is
-deleted.
+primary, where peadm::restore also unpacks it and removes the unpacked
+directory itself when it succeeds. When the migration succeeds, the
+copies on this machine and the new primary are deleted unless this is
+true. The old primary's copy is always kept, and the plan says where it
+is. If the migration fails, nothing is deleted.
 
 Default value: `false`
 

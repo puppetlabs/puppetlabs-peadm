@@ -1338,10 +1338,24 @@ describe 'peadm::migrate' do
         "The migration backup holds PE secrets. Copies: #{old_primary_host}:#{backup_path}, " \
         "this machine:#{downloaded_backup_path}, #{new_primary_host}:/tmp/mock-backup.tar.gz. " \
         'If the migration succeeds, the last two are deleted unless keep_backup is true. ' \
-        "peadm::restore also unpacks the last one to #{new_primary_host}:/tmp/mock-backup, which is deleted with it.",
+        "peadm::restore unpacks the last one to #{new_primary_host}:/tmp/mock-backup and removes that directory itself " \
+        'when it succeeds; if it fails, delete the directory yourself.',
       ))
 
       expect(run_plan('peadm::migrate', base_params)).to be_ok
+    end
+
+    it 'has said where the backup is when it cannot be downloaded, and deletes nothing' do
+      stub_full_flow!
+      expect_out_message.with_params(message_containing("It is at #{old_primary_host}:#{backup_path}. If the migration fails, nothing is deleted."))
+      allow_download(backup_path).error_with('msg' => 'No space left on device', 'kind' => 'bolt/file-transfer-error')
+      expect_upload(downloaded_backup_path).not_be_called
+      expect_command(remote_cleanup).not_be_called
+
+      result = run_plan('peadm::migrate', base_params)
+
+      expect(result).not_to be_ok
+      expect(result.value.kind).to eq('bolt/run-failure')
     end
 
     it 'has already said where the copies are when the upload fails, and deletes nothing' do
@@ -1390,8 +1404,7 @@ describe 'peadm::migrate' do
       expect_command(remote_cleanup).not_be_called
       expect_out_message.with_params(message_containing(
         "Kept the migration backup copies, as keep_backup is true: #{old_primary_host}:#{backup_path}, " \
-        "this machine:#{downloaded_backup_path}, #{new_primary_host}:/tmp/mock-backup.tar.gz, " \
-        "and the copy that peadm::restore unpacked to #{new_primary_host}:/tmp/mock-backup.",
+        "this machine:#{downloaded_backup_path}, #{new_primary_host}:/tmp/mock-backup.tar.gz. They hold PE secrets",
       ))
 
       expect(run_plan('peadm::migrate', base_params.merge('keep_backup' => true))).to be_ok
@@ -1419,7 +1432,10 @@ describe 'peadm::migrate' do
         allow_plan(failing_plan).error_with('msg' => "#{failing_plan} failed", 'kind' => 'peadm/test')
         expect_command(remote_cleanup).not_be_called
 
-        expect(run_plan('peadm::migrate', base_params.merge(extra_params))).not_to be_ok
+        result = run_plan('peadm::migrate', base_params.merge(extra_params))
+
+        expect(result).not_to be_ok
+        expect(result.value.kind).to eq('peadm/test')
         expect(File).to exist(downloaded_backup_path)
       end
     end
