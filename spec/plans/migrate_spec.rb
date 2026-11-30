@@ -1127,6 +1127,52 @@ describe 'peadm::migrate' do
       end
     end
 
+    # File.delete raises a plain Errno error, which catch_errors does not catch,
+    # so a failed delete of the local copy used to end the plan with a raw
+    # bolt/pal-error instead of the documented error.
+    it 'stops before the backup, naming the local copy, when it cannot be deleted after the key is copied' do
+      stub_full_flow!
+      stub_code_manager_config!('r10k_remote' => remote, 'r10k_private_key' => key_path)
+      expect_nothing_changed
+
+      with_downloaded_key do |local_key|
+        allow(File).to receive(:delete).and_call_original
+        allow(File).to receive(:delete).with(local_key).and_raise(Errno::EACCES, local_key)
+        expect_command("chmod 0600 #{key_path}").with_targets([new_primary_host])
+
+        result = run_plan('peadm::migrate', base_params)
+
+        expect(result).not_to be_ok
+        expect(result.value.kind).to eq('peadm/deploy-key-copy-failed')
+        expect(result.value.msg).to eq(
+          "The Code Manager deploy key #{key_path} was copied from #{old_primary_host} to #{new_primary_host}, but its copy " \
+          "#{local_key} on this machine could not be deleted: Permission denied - #{local_key}. Nothing has been backed up or " \
+          'installed yet: delete the copy yourself, then run peadm::migrate again.',
+        )
+        expect(File.exist?(local_key)).to be(true)
+      end
+    end
+
+    it 'reports both problems when the key cannot be copied and its local copy cannot be deleted' do
+      stub_full_flow!
+      stub_code_manager_config!('r10k_remote' => remote, 'r10k_private_key' => key_path)
+      expect_nothing_changed
+
+      with_downloaded_key do |local_key|
+        allow(File).to receive(:delete).and_call_original
+        allow(File).to receive(:delete).with(local_key).and_raise(Errno::EACCES, local_key)
+        expect_upload(local_key).error_with('msg' => 'Permission denied', 'kind' => 'bolt/file-transfer-error')
+
+        result = run_plan('peadm::migrate', base_params)
+
+        expect(result.value.kind).to eq('peadm/deploy-key-copy-failed')
+        expect(result.value.msg).to include('Error: Permission denied')
+        expect(result.value.msg).to end_with(
+          "The copy #{local_key} on this machine could not be deleted either (Permission denied - #{local_key}): delete it yourself.",
+        )
+      end
+    end
+
     it 'quotes a deploy key path that needs it in the commands, and uploads to the path as is' do
       stub_full_flow!
       odd_path = "/etc/puppetlabs/puppetserver/ssh dir/it's.rsa"
@@ -1147,6 +1193,14 @@ describe 'peadm::migrate' do
       'a deploy key path ending in /' => ['r10k_private_key', '/etc/puppetlabs/puppetserver/ssh/'],
       "a deploy key path with a '..' segment" => ['r10k_private_key', '/etc/puppetlabs/puppetserver/ssh/../key.rsa'],
       'known hosts given as lines of text' => ['r10k_known_hosts', ['github.com ssh-ed25519 AAAAC3Nza']],
+      'a known host without a key' => ['r10k_known_hosts', [{ 'name' => 'github.com', 'type' => 'ssh-ed25519' }]],
+      'a known host without a type' => ['r10k_known_hosts', [{ 'name' => 'github.com', 'key' => 'AAAAC3Nza' }]],
+      'a known host without a name' => ['r10k_known_hosts', [{ 'type' => 'ssh-ed25519', 'key' => 'AAAAC3Nza' }]],
+      'a known host with an empty key' => ['r10k_known_hosts', [{ 'name' => 'github.com', 'type' => 'ssh-ed25519', 'key' => '' }]],
+      'a known host whose key is not text' => ['r10k_known_hosts', [{ 'name' => 'github.com', 'type' => 'ssh-ed25519', 'key' => 7 }]],
+      'one good and one malformed known host' => ['r10k_known_hosts', [
+        { 'name' => 'github.com', 'type' => 'ssh-ed25519', 'key' => 'AAAAC3Nza' }, { 'name' => 'gitlab.com' }
+      ]],
     }.each do |description, (setting, value)|
       it "stops before the backup for #{description}" do
         stub_full_flow!
@@ -1178,7 +1232,7 @@ describe 'peadm::migrate' do
       expect(result.value.msg).to eq(
         "These Code Manager settings on #{old_primary_host} have values of the wrong type: " \
         "#{prefix}r10k_private_key in the PE Master node group (expected an absolute file path with no '..'), " \
-        "#{prefix}r10k_known_hosts in /etc/puppetlabs/enterprise/conf.d/pe.conf (expected an array of hashes), " \
+        "#{prefix}r10k_known_hosts in /etc/puppetlabs/enterprise/conf.d/pe.conf (expected an array of hashes, each with a name, type and key), " \
         "#{prefix}r10k_git_provider in the PE Master node group (expected 'rugged' or 'shellgit'). " \
         "Nothing has been changed: fix them on #{old_primary_host}, then run peadm::migrate again.",
       )
@@ -1340,6 +1394,61 @@ describe 'peadm::migrate' do
         'and /tmp/mock-backup (The command failed with exit code 1). They hold PE secrets: delete them yourself.',
       )
       expect(File).not_to exist(downloaded_backup_path)
+    end
+
+    # The old primary's copy is the operator's to keep. With allow_any_command in
+    # stub_full_flow!, a plan that ran the cleanup there would otherwise pass.
+    it 'never runs the cleanup on the old primary, so its copy of the backup is kept' do
+      stub_full_flow!
+      expect_command(remote_cleanup).with_targets([old_primary_host]).not_be_called
+      expect_command(remote_cleanup).with_targets([new_primary_host])
+
+      expect(run_plan('peadm::migrate', base_params)).to be_ok
+    end
+
+    # File.delete raises a plain Errno error, which catch_errors does not catch.
+    # The failed delete used to end the plan with a raw bolt/pal-error, before the
+    # copies on the new primary were deleted and the old primary's was reported.
+    context 'when the copy on this machine cannot be deleted' do
+      before(:each) do
+        allow(File).to receive(:delete).and_call_original
+        allow(File).to receive(:delete).with(downloaded_backup_path).and_raise(Errno::EACCES, downloaded_backup_path)
+      end
+
+      it 'still deletes the copies on the new primary and names the old primary\'s copy, then fails naming what is left' do
+        stub_full_flow!
+        expect_command(remote_cleanup).with_targets([new_primary_host])
+        expect_out_message.with_params(
+          "Removed the migration backup copies /tmp/mock-backup.tar.gz and /tmp/mock-backup on #{new_primary_host}.",
+        )
+        expect_out_message.with_params(message_containing("is still at #{old_primary_host}:#{backup_path}."))
+
+        result = run_plan('peadm::migrate', base_params)
+
+        expect(result).not_to be_ok
+        expect(result.value.kind).to eq('peadm/backup-cleanup-failed')
+        expect(result.value.msg).to include(
+          "could not be deleted: this machine:#{downloaded_backup_path} (Permission denied - #{downloaded_backup_path}). " \
+          'They hold PE secrets: delete them yourself.',
+        )
+        expect(File).to exist(downloaded_backup_path)
+      end
+
+      it 'names the copies on both machines when the new primary\'s cannot be deleted either' do
+        stub_full_flow!
+        expect_command(remote_cleanup).with_targets([new_primary_host]).error_with(
+          'msg' => 'The command failed with exit code 1', 'kind' => 'puppetlabs.tasks/command-error',
+        )
+        expect_out_message.with_params(message_containing("is still at #{old_primary_host}:#{backup_path}."))
+
+        result = run_plan('peadm::migrate', base_params)
+
+        expect(result.value.kind).to eq('peadm/backup-cleanup-failed')
+        expect(result.value.msg).to include(
+          "this machine:#{downloaded_backup_path} (Permission denied - #{downloaded_backup_path}); " \
+          "#{new_primary_host}:/tmp/mock-backup.tar.gz and /tmp/mock-backup (The command failed with exit code 1)",
+        )
+      end
     end
   end
 end

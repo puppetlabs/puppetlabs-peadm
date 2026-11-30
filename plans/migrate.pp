@@ -205,7 +205,7 @@ plan peadm::migrate (
   $code_manager_expected = {
     'r10k_remote'       => 'a non-empty string',
     'r10k_private_key'  => "an absolute file path with no '..'",
-    'r10k_known_hosts'  => 'an array of hashes',
+    'r10k_known_hosts'  => 'an array of hashes, each with a name, type and key',
     'r10k_git_provider' => "'rugged' or 'shellgit'",
   }
   $code_manager_read = run_task('peadm::get_code_manager_config', $old_primary_target, '_catch_errors' => true).first
@@ -236,8 +236,18 @@ plan peadm::migrate (
   } + $pe_master_settings).filter |$_setting, $value| {
     !($value =~ Variant[Undef, String[0, 0], Collection[0, 0]])
   }
+  # Each known host needs a name, type and key, or PE's install fails on the new
+  # primary, after the backup. Other attributes (such as target) are allowed:
+  # unlike Peadm::Known_hosts, which peadm::install uses, the old primary may
+  # have been installed without peadm.
+  $known_hosts_keys = ['name', 'type', 'key']
   $invalid_settings = $code_manager_types.keys.filter |$setting| {
-    $setting in $code_manager_settings and !($code_manager_settings[$setting] =~ $code_manager_types[$setting])
+    $setting in $code_manager_settings and !(
+      $code_manager_settings[$setting] =~ $code_manager_types[$setting]
+      and ($setting != 'r10k_known_hosts' or $code_manager_settings[$setting].all |$host| {
+          $known_hosts_keys.all |$attribute| { $host[$attribute] =~ String[1] }
+      })
+    )
   }
   unless empty($invalid_settings) {
     $invalid_descriptions = $invalid_settings.map |$setting| {
@@ -275,21 +285,36 @@ plan peadm::migrate (
         true    => run_command("chmod 0600 ${shellquote($deploy_key)}", $new_primary_host, '_catch_errors' => true).first,
         default => $key_upload,
       }
-      file::delete($key_download['path'])
+      # Not file::delete, nor catch_errors around it: file::delete raises a plain
+      # Ruby error, which catch_errors does not catch.
+      $key_local_error = peadm::delete_local_file($key_download['path'])
     } else {
       $key_copy = $key_download
+      $key_local_error = undef
     }
-    unless $key_copy.ok {
+    if $key_copy.ok {
+      if $key_local_error {
+        fail_plan(@("MSG"/L), 'peadm/deploy-key-copy-failed')
+          The Code Manager deploy key ${deploy_key} was copied from ${old_primary_name} to ${new_primary_name}, \
+          but its copy ${key_download['path']} on this machine could not be deleted: ${key_local_error}. \
+          Nothing has been backed up or installed yet: delete the copy yourself, then run peadm::migrate again.
+          |- MSG
+      }
+    } else {
       # A failed command's error message only gives the exit code; its output
       # says why.
       $key_copy_output = $key_copy['merged_output'] ? {
         String[1] => ": ${key_copy['merged_output'].strip}",
         default   => '',
       }
+      $key_local_note = $key_local_error ? {
+        String  => " The copy ${key_download['path']} on this machine could not be deleted either (${key_local_error}): delete it yourself.",
+        default => '',
+      }
       fail_plan(@("MSG"/L), 'peadm/deploy-key-copy-failed')
         Could not copy the Code Manager deploy key ${deploy_key} from ${old_primary_name} to ${new_primary_name}. \
         Nothing has been backed up or installed yet, but the key or its directory may already be on ${new_primary_name}: \
-        fix the cause, then run peadm::migrate again. Error: ${key_copy.error.message}${key_copy_output}
+        fix the cause, then run peadm::migrate again. Error: ${key_copy.error.message}${key_copy_output}${key_local_note}
         |- MSG
     }
   }
@@ -494,9 +519,13 @@ plan peadm::migrate (
       They hold PE secrets: delete them once you no longer need them.
       |- MSG
   } else {
-    $local_cleanup = catch_errors() || { file::delete($download_path) }
-    if $local_cleanup =~ Error {
-      $local_cleanup_failure = ["this machine:${download_path} (${local_cleanup.message})"]
+    # Not file::delete, nor catch_errors around it: file::delete raises a plain
+    # Ruby error, which catch_errors does not catch. That would end the plan
+    # here, before the new primary's copies are deleted and the old primary's
+    # is reported.
+    $local_cleanup_error = peadm::delete_local_file($download_path)
+    if $local_cleanup_error {
+      $local_cleanup_failure = ["this machine:${download_path} (${local_cleanup_error})"]
     } else {
       out::message("Removed the migration backup copy ${download_path} on this machine.")
       $local_cleanup_failure = []

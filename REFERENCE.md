@@ -28,6 +28,7 @@ primary_host vs replica_host) the node was passed as.
 * [`peadm::check_version_and_known_hosts`](#peadm--check_version_and_known_hosts): Checks PE verison and warns about setting r10k_known_hosts
 * [`peadm::convert_hash`](#peadm--convert_hash): converts two arrays into hash
 * [`peadm::convert_status`](#peadm--convert_status): Transforms a value in a human readable status with or without colors
+* [`peadm::delete_local_file`](#peadm--delete_local_file): Deletes a file on the machine running Bolt, like Bolt's `file::delete`, but returns a failure as text instead of raising it.  `file::delete` 
 * [`peadm::determine_status`](#peadm--determine_status): Produces a summarized hash of the given status data
 * [`peadm::fail_on_transport`](#peadm--fail_on_transport): Fails if any nodes have the chosen transport.  Useful for excluding PCP when it's not appopriate
 * [`peadm::file_content_upload`](#peadm--file_content_upload)
@@ -545,6 +546,40 @@ the total number of services, used only when the status is an integer
 Data type: `Optional[Boolean]`
 
 Adds colors to the status, defaults to true
+
+### <a name="peadm--delete_local_file"></a>`peadm::delete_local_file`
+
+Type: Ruby 4.x API
+
+Deletes a file on the machine running Bolt, like Bolt's `file::delete`, but
+returns a failure as text instead of raising it.
+
+`file::delete` raises a plain Ruby error (Errno::EACCES, for example). A
+plan's `catch_errors` only catches Bolt errors, so it can't catch that: the
+plan ends in a `bolt/pal-error` and skips whatever it still had to do. This
+function lets the plan report the failure, and carry on, in its own way.
+
+A file that is already gone counts as deleted.
+
+#### `peadm::delete_local_file(String[1] $path)`
+
+Deletes a file on the machine running Bolt, like Bolt's `file::delete`, but
+returns a failure as text instead of raising it.
+
+`file::delete` raises a plain Ruby error (Errno::EACCES, for example). A
+plan's `catch_errors` only catches Bolt errors, so it can't catch that: the
+plan ends in a `bolt/pal-error` and skips whatever it still had to do. This
+function lets the plan report the failure, and carry on, in its own way.
+
+A file that is already gone counts as deleted.
+
+Returns: `Optional[String]`
+
+##### `path`
+
+Data type: `String[1]`
+
+
 
 ### <a name="peadm--determine_status"></a>`peadm::determine_status`
 
