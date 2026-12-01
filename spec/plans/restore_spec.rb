@@ -60,17 +60,22 @@ describe 'peadm::restore' do
   before(:each) do |example|
     allow_apply
 
-    # Normalize whitespace around `=>` so the expected string matches the plan's
-    # single-spaced hash rendering on every Ruby: Ruby 3.4's Hash#to_s already
-    # spaces `=>`, older Rubies do not — collapse both to a single ` => `.
-    expect_out_message.with_params('cluster: ' + cluster.to_s.delete('"').gsub(%r{\s*=>\s*}, ' => '))
+    # Tests tagged `fails_on_params: true` fail the plan before it reads the
+    # cluster configuration, so it never prints it.
+    unless example.metadata[:fails_on_params]
+      # Normalize whitespace around `=>` so the expected string matches the plan's
+      # single-spaced hash rendering on every Ruby: Ruby 3.4's Hash#to_s already
+      # spaces `=>`, older Rubies do not — collapse both to a single ` => `.
+      expect_out_message.with_params('cluster: ' + cluster.to_s.delete('"').gsub(%r{\s*=>\s*}, ' => '))
+    end
     # Tests tagged `cluster_error: true` exercise the guard that fail_plan()s
     # before this point in the plan is ever reached, so the ldap-secret
     # message never fires there. Without this exclusion, expect_out_message
     # would register an unmet expectation and mask the assertions those tests
     # actually care about. Tests tagged `stops_at_certs_restore: true` fail the
-    # plan at the certs restore, which also comes before that message.
-    unless example.metadata[:cluster_error] || example.metadata[:stops_at_certs_restore]
+    # plan at the certs restore, which also comes before that message, and
+    # tests tagged `fails_on_params: true` stop even earlier.
+    unless example.metadata[:cluster_error] || example.metadata[:stops_at_certs_restore] || example.metadata[:fails_on_params]
       expect_out_message.with_params('# Restoring ldap secret key if it exists')
     end
     allow_task('peadm::puppet_runonce')
@@ -223,9 +228,8 @@ describe 'peadm::restore' do
         'targets'          => 'primary',
         'input_file'       => backup_tarball,
         'restore_type'     => 'migration',
-        # peadm::rbac_token's task metadata requires 'password' to be a
-        # String, so a real console_password must be supplied for the
-        # migration path (which is the only restore_type that calls it).
+        # restore_type=migration requires a non-blank console_password: the
+        # plan fails up front without one (see the fails_on_params examples).
         'console_password' => 'Password1',
       }
     end
@@ -528,6 +532,24 @@ describe 'peadm::restore' do
       expect(result).not_to be_ok
       expect(result.value.kind).to eq('bolt/plan-failure')
       expect(result.value.msg).to eq('Failed to obtain RBAC token after 5 attempts: rbac-service unavailable')
+    end
+
+    # A migration restore needs console_password for the peadm::rbac_token
+    # step near its end, after it has stopped services and restored the
+    # databases, so a missing or blank password must fail the plan before it
+    # touches the target.
+    [nil, '', "  \n"].each do |password|
+      it "fails before changing anything when console_password is #{password.inspect}", fails_on_params: true do
+        params = migration_params.merge('console_password' => password).compact
+        expect_command("umask 0077   && cd /input   && tar -xzf /input/file.tar.gz\n").not_be_called
+        expect_task('peadm::get_peadm_config').not_be_called
+
+        result = run_plan('peadm::restore', params)
+
+        expect(result).not_to be_ok
+        expect(result.value.kind).to eq('peadm/missing-console-password')
+        expect(result.value.msg).to include('console_password', 'restore_type=migration')
+      end
     end
   end
 

@@ -2888,7 +2888,7 @@ This should be the primary puppetserver for the puppet cluster
 
 Data type: `Enum['recovery', 'recovery-db', 'custom', 'migration']`
 
-Choose from `recovery`, `recovery-db` and `custom`
+Choose from `recovery`, `recovery-db`, `custom` and `migration`
 
 Default value: `'recovery'`
 
@@ -2910,7 +2910,10 @@ The file containing the backup to restore from
 
 Data type: `Optional[String]`
 
-
+The console admin password of the primary the backup was taken from.
+Required when restore_type is `migration`: that restore puts the backed-up
+RBAC database in place and then requests an RBAC token with this password.
+The other restore types don't use it.
 
 Default value: `undef`
 
