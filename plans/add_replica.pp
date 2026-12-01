@@ -306,7 +306,7 @@ plan peadm::add_replica(
       "${result.target.name}: ${detail}"
     }.join("\n\n")
 
-    fail_plan(@("MSG")/L)
+    fail_plan(@("MSG"/L))
       peadm::provision_replica (enable) failed; the replica was provisioned but not enabled. \
       Underlying error:
 
