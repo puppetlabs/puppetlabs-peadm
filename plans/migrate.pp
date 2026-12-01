@@ -483,6 +483,73 @@ plan peadm::migrate (
       out::message("Purging node: ${node}")
       run_command("/opt/puppetlabs/bin/puppet node purge ${node}", $new_primary_host)
     }
+
+    # The new primary builds its file-sync client list from PuppetDB when it
+    # runs Puppet, and restore's last run, before this purge, still found the old
+    # nodes there. The first Puppet run after the purge also changed its CA
+    # infrastructure inventory and client-tools node list, among other settings
+    # (seen on a live migration, PE 2025.12.1). Until that run they name the
+    # purged nodes, and a `puppet-code deploy --wait` waits on the purged primary
+    # until the sync timeout (PE-48756). So run Puppet on the new primary once,
+    # straight after the purge.
+    #
+    # A failed run is a warning, not a failed plan: before PE-48756 the steps
+    # below ran with no Puppet run after the purge, so they don't need one, and
+    # the wait below fails the plan if a failed run left pe-puppetserver down.
+    # Stopping here would skip those steps (adding the database and replica
+    # hosts, enabling the agent, the upgrade and the backup cleanup) for lists
+    # that the next successful run clears. The warning says how to get that run
+    # (documentation/decisions/0001-failures-that-may-end-with-warnings.md, row 21).
+    $post_purge_run = run_task('peadm::puppet_runonce', $new_primary_host, '_catch_errors' => true).first
+    unless $post_purge_run.ok {
+      # The task prints a line of its own (its wait for a run in progress) before
+      # Puppet's output, so drop it. The task runs Puppet without colour, so
+      # removing colour codes is only a safeguard.
+      $post_purge_output = $post_purge_run['_output'] ? {
+        String  => $post_purge_run['_output'].regsubst(/\ACheck for and wait up to [^\n]*\n/, '').regsubst(/\e\[[0-9;]*m/, '', 'G'),
+        default => '',
+      }
+      # Puppet prints an error in the middle of a run: what follows is the
+      # resources it skipped because of it, and the run time. So show the Error
+      # lines, from anywhere in the output, up to 500 characters (501 here, to
+      # see whether there are more).
+      $post_purge_error_lines = $post_purge_output.split(/\r?\n/).filter |$line| { $line =~ /\A\s*Error: / }
+      $post_purge_errors = peadm::sanitize_log_text($post_purge_error_lines.join("\n"), 501)
+      # Otherwise show the end of the output. sanitize_log_text keeps the start of
+      # its text, so give it only the last 2000 characters (the whole output when
+      # it is shorter), which normally leaves at least 500 after line breaks are
+      # folded and surrounding blanks stripped (Puppet starts every line with its
+      # level).
+      $post_purge_tail = peadm::sanitize_log_text($post_purge_output[-2000, 2000], 2000).strip
+      $post_purge_detail = if $post_purge_errors.length > 500 {
+        "${post_purge_errors[0, 500]}..."
+      } elsif !empty($post_purge_errors) {
+        $post_purge_errors
+      } elsif $post_purge_tail.length > 500 {
+        "...${post_purge_tail[-500, 500]}"
+      } elsif !empty($post_purge_tail) {
+        $post_purge_tail
+      } else {
+        # Bolt's message can end in a line break, and hold the task's stderr.
+        $post_purge_message = peadm::sanitize_log_text($post_purge_run.error.message, 501).strip
+        $post_purge_message.length > 500 ? {
+          true    => "${post_purge_message[0, 500]}...",
+          default => $post_purge_message,
+        }
+      }
+      out::message(@("MSG"/L))
+        WARN  The Puppet run on the new primary ${new_primary_name}, after purging the old nodes, failed \
+        (${post_purge_detail}). Until a Puppet run there succeeds, its file-sync client list, CA inventory, \
+        client-tools node list and other settings may still name the purged nodes, and a \
+        'puppet-code deploy --wait' may wait on one. Next: fix the cause shown, then run 'puppet agent -t' \
+        on ${new_primary_name}.
+        |- MSG
+    }
+    # A Puppet run on the primary can leave pe-puppetserver restarting, and the
+    # steps below call it; restore waits after its own run for the same reason.
+    # This checks pe-puppetserver's status (port 8140) only, not PuppetDB, the
+    # console or the orchestrator.
+    peadm::wait_until_service_ready('all', $new_primary_host)
   } else {
     out::message('No nodes to purge from old configuration')
   }
