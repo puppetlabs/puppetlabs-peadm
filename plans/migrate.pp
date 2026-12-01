@@ -504,7 +504,7 @@ plan peadm::migrate (
 
   # provision a replica if one is provided
   if $replica_host {
-    # TODO PE-48752: add_replica does not copy the Code Manager deploy key to the replica.
+    # add_replica copies the Code Manager deploy key from the new primary to the replica (PE-48752).
     run_plan('peadm::add_replica', {
         primary_host => $new_primary_host,
         replica_host => $replica_host,
