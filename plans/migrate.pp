@@ -229,6 +229,21 @@ plan peadm::migrate (
       Error: ${code_manager_read_error}
       |- MSG
   }
+
+  # What the task says about which node group it read: that it is not named PE
+  # Master, which of several it used, or that several groups could be the PE
+  # Infrastructure group. The settings below are checked after this, and a
+  # failure names "the PE Master node group", so say which group it was first.
+  # Bolt shows a task's stderr only with --stream, so print it here, and again
+  # when the migration finishes.
+  $code_manager_notes = $code_manager_read['warnings'] ? {
+    Array[String[1]] => $code_manager_read['warnings'],
+    default          => [],
+  }
+  $code_manager_notes.each |$note| {
+    out::message("Warning: ${note}")
+  }
+
   # PE's installer copies r10k_remote, r10k_private_key and r10k_git_provider
   # from pe.conf into the PE Master group, but not r10k_known_hosts
   # (pe_install::install::classification in PE 2025.12). So a primary
@@ -522,6 +537,9 @@ plan peadm::migrate (
       Warning: migration finished, but these Code Manager settings on the old primary were not carried across: \
       ${code_manager_not_carried.join(', ')}. Set them on the new primary.
       |- MSG
+  }
+  unless empty($code_manager_notes) {
+    out::message("Warning: migration finished. About how the old primary's PE Master node group was found: ${code_manager_notes.join(' ')}")
   }
 
   # The migration has succeeded, so delete the backup copies it made (PE-48753).

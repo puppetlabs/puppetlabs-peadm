@@ -79,13 +79,14 @@ describe 'peadm::migrate' do
   # primary had no Code Manager remote. _sensitive is wrapped in Sensitive as
   # real Bolt does when it parses task output (BoltSpec's stub would otherwise
   # hand the plan a plain Hash).
-  def stub_code_manager_config!(settings = {}, not_carried = [])
-    allow_task('peadm::get_code_manager_config')
-      .with_targets([old_primary_host])
-      .always_return({
-                       '_sensitive' => Puppet::Pops::Types::PSensitiveType::Sensitive.new({ 'settings' => settings }),
-                       'not_carried' => not_carried,
-                     })
+  def stub_code_manager_config!(settings = {}, not_carried = [], warnings = nil)
+    output = {
+      '_sensitive' => Puppet::Pops::Types::PSensitiveType::Sensitive.new({ 'settings' => settings }),
+      'not_carried' => not_carried,
+    }
+    # Only when the task has something to say about which node group it read.
+    output['warnings'] = warnings unless warnings.nil?
+    allow_task('peadm::get_code_manager_config').with_targets([old_primary_host]).always_return(output)
   end
 
   # Stub the old primary's license file(s). A nil content mirrors the
@@ -1290,6 +1291,69 @@ describe 'peadm::migrate' do
       )
 
       expect(run_plan('peadm::migrate', base_params)).to be_ok
+    end
+
+    # The task finds the PE Master node group by where it is, so it says when it
+    # read a group that is not named PE Master, or had to choose between several.
+    # Bolt shows a task's stderr only with --stream, so the plan prints it.
+    describe 'what the task says about the node group it read' do
+      let(:renamed_note) { "The Code Manager settings are read from the node group 'Primary Servers' (master), not from a node group named 'PE Master'." }
+      let(:chosen_note) { "Using 'PE Master' (named) as the PE Master node group; not used: 'Backup Master' (other)." }
+
+      [1, 2].each do |count|
+        it "prints #{count} note#{'s' if count > 1} when the task says #{count}, now and when the migration finishes" do
+          stub_full_flow!
+          notes = [renamed_note, chosen_note].first(count)
+          stub_code_manager_config!({ 'r10k_remote' => remote }, [], notes)
+          expect_install_pe_conf_data("#{prefix}r10k_remote" => remote)
+          notes.each { |note| expect_out_message.with_params("Warning: #{note}") }
+          expect_out_message.with_params("Warning: migration finished. About how the old primary's PE Master node group was found: #{notes.join(' ')}")
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+      end
+
+      # The note says which group was read. It matters most when a value in
+      # that group is wrong, so it comes before the settings are checked.
+      it 'prints the notes before it stops for settings of the wrong type, which name the PE Master node group' do
+        stub_full_flow!
+        stub_code_manager_config!({ 'r10k_remote' => remote, 'r10k_git_provider' => 'bogus' }, [], [renamed_note])
+        expect_nothing_changed
+        expect_out_message.with_params("Warning: #{renamed_note}")
+
+        result = run_plan('peadm::migrate', base_params)
+
+        expect(result.value.kind).to eq('peadm/invalid-code-manager-settings')
+      end
+
+      it 'prints nothing about the node group when the task has nothing to say' do
+        stub_full_flow!
+        stub_code_manager_config!({ 'r10k_remote' => remote })
+        expect_install_pe_conf_data("#{prefix}r10k_remote" => remote)
+        expect_out_message.with_params(message_containing('PE Master node group')).not_be_called
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      # Only a list of non-empty text is printed. warnings is outside _sensitive, so
+      # anything else is dropped whole rather than printed, with its contents.
+      [
+        ['text instead of a list', 'not a list'],
+        ['an empty list', []],
+        ['a list with an empty string', ['a note', '']],
+        ['a list with a Hash that holds a credential', ['a note', { 'r10k_remote' => 'https://user:SECRET@git.example.com/x.git' }]],
+      ].each do |what, warnings|
+        it "prints nothing when warnings is #{what}, and carries on" do
+          stub_full_flow!
+          stub_code_manager_config!({ 'r10k_remote' => remote }, [], warnings)
+          expect_install_pe_conf_data("#{prefix}r10k_remote" => remote)
+          ['PE Master node group', 'a note', 'SECRET'].each do |text|
+            expect_out_message.with_params(message_containing(text)).not_be_called
+          end
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+      end
     end
 
     it 'stops before the backup, keeping the task error kind, when the old Code Manager settings cannot be read' do

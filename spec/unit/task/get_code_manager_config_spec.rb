@@ -202,6 +202,363 @@ describe GetCodeManagerConfig do
     expect_error(["The classifier at #{url} has no 'PE Master' node group."], 'peadm/pe-master-group-missing')
   end
 
+  # Customers rename built-in node groups (PE-47659 was a renamed PE
+  # Infrastructure group). When the PE Infrastructure group can be identified
+  # (directly under All Nodes, with the puppet_enterprise class and an id), the
+  # PE Master group is one of its direct children: one that has the
+  # puppet_enterprise::profile::master class, or is named PE Master. Compiler
+  # groups that have the class are below PE Master, not direct children. When it
+  # cannot be identified, only a group named PE Master is looked for. What the
+  # task decided that the operator may want to know goes in `warnings` (and on
+  # stderr), as names and ids only.
+  describe 'finding the PE Master group by where it is' do
+    let(:all_nodes) { '00000000-0000-4000-8000-000000000000' }
+    let(:secret_profile) { profile('r10k_remote' => 'https://user:SECRET@git.example.com/x.git') }
+    let(:profile_class) { 'puppet_enterprise::profile::master' }
+
+    def infra(name: 'PE Infrastructure', id: 'infra')
+      { 'id' => id, 'name' => name, 'parent' => all_nodes, 'classes' => { 'puppet_enterprise' => {} } }
+    end
+
+    def master(name: 'PE Master', id: 'master', classes: profile(carried), parent: 'infra')
+      { 'id' => id, 'name' => name, 'parent' => parent, 'classes' => classes }
+    end
+
+    def compiler_group
+      { 'id' => 'compilers', 'name' => 'PE Compiler', 'parent' => 'master', 'classes' => profile('puppetdb_host' => ['x']) }
+    end
+
+    def carried_settings
+      { '_sensitive' => { 'settings' => carried }, 'not_carried' => [] }
+    end
+
+    # The task's stdout lines, exit status and everything it wrote to stderr.
+    def run_task_and_stderr
+      original = $stderr
+      $stderr = StringIO.new
+      output, status = run_task
+      [output, status, $stderr.string]
+    ensure
+      $stderr = original
+    end
+
+    def renamed_note(name, id)
+      "The Code Manager settings are read from the node group '#{name}' (#{id}), which is directly under the PE Infrastructure group " \
+        "and has the #{profile_class} class, not from a node group named 'PE Master'."
+    end
+
+    # Runs the task, expects settings and exactly this note, in `warnings` and on stderr.
+    def expect_carried_settings_with(note)
+      output, status, stderr = run_task_and_stderr
+
+      expect(status).to be_nil
+      expect(JSON.parse(output.first)).to eq(carried_settings.merge('warnings' => [note]))
+      expect(stderr).to eq("#{note}\n")
+    end
+
+    context 'when the PE Infrastructure group is identified' do
+      it 'reads a PE Master group with the usual name, and says nothing' do
+        stub_groups([infra, master, compiler_group])
+
+        output, status, stderr = run_task_and_stderr
+
+        expect(status).to be_nil
+        expect(JSON.parse(output.first)).to eq(carried_settings)
+        expect(stderr).to be_empty
+      end
+
+      it 'reads a PE Master group that has been renamed, and says which group it read' do
+        stub_groups([infra, master(name: 'Primary Servers'), compiler_group])
+
+        expect_carried_settings_with(renamed_note('Primary Servers', 'master'))
+      end
+
+      it 'reads a renamed PE Master group when the PE Infrastructure group has been renamed too' do
+        stub_groups([infra(name: 'Our Infrastructure'), master(name: 'Primary Servers'), compiler_group])
+
+        expect_carried_settings_with(renamed_note('Primary Servers', 'master'))
+      end
+
+      # The name PE Master may be taken by another group, once the real one is
+      # renamed. The real one is the one that is under PE Infrastructure.
+      it 'does not mistake a group that took the name PE Master elsewhere for the renamed one' do
+        decoy = master(id: 'decoy', parent: all_nodes, classes: secret_profile)
+        stub_groups([infra, master(name: 'Primary Servers'), decoy])
+
+        expect_carried_settings_with(renamed_note('Primary Servers', 'master'))
+      end
+
+      it 'reads a PE Master group that has no profile class' do
+        stub_groups([infra, master(classes: {})])
+
+        output, status, stderr = run_task_and_stderr
+
+        expect(status).to be_nil
+        expect(JSON.parse(output.first)).to eq('_sensitive' => { 'settings' => {} }, 'not_carried' => [])
+        expect(stderr).to be_empty
+      end
+
+      it 'does not count a group below PE Master that has the puppet_enterprise class as a PE Infrastructure group' do
+        nested = { 'id' => 'nested', 'name' => 'Nested', 'parent' => 'master', 'classes' => { 'puppet_enterprise' => {} } }
+        stub_groups([infra(name: 'Our Infrastructure'), master(name: 'Primary Servers'), nested])
+
+        expect_carried_settings_with(renamed_note('Primary Servers', 'master'))
+      end
+
+      # All Nodes is its own parent in the classifier. It is not a PE Infrastructure group, whatever classes it has.
+      it 'does not count All Nodes itself as a PE Infrastructure group' do
+        root = { 'id' => all_nodes, 'name' => 'All Nodes', 'parent' => all_nodes, 'classes' => { 'puppet_enterprise' => {} } }
+        stub_groups([root, infra(name: 'Our Infrastructure'), master(name: 'Primary Servers')])
+
+        expect_carried_settings_with(renamed_note('Primary Servers', 'master'))
+      end
+
+      it 'does not count a group whose classes are not a Hash, as the PE Infrastructure group or as PE Master' do
+        no_classes = { 'id' => 'plain', 'name' => 'Plain', 'parent' => all_nodes, 'classes' => nil }
+        stub_groups([no_classes, infra, master(name: 'Primary Servers', classes: [profile_class])])
+
+        expect_error(["has no node group directly under the PE Infrastructure group 'PE Infrastructure' (infra) that is named 'PE Master' or has the " \
+                      "#{profile_class} class."], 'peadm/pe-master-group-missing')
+      end
+
+      it 'fails, saying what it looked for, when nothing under the PE Infrastructure group qualifies, without any group data' do
+        # config_data is not what the lookup goes by: this group does not qualify.
+        other = { 'id' => 'other', 'name' => 'Something Else', 'parent' => 'infra', 'classes' => {},
+                  'config_data' => { profile_class => { 'r10k_remote' => 'https://user:SECRET@git.example.com/x.git' } } }
+        stub_groups([infra, other])
+
+        msg = expect_error(["The classifier at #{url} has no node group directly under the PE Infrastructure group 'PE Infrastructure' (infra) " \
+                            "that is named 'PE Master' or has the #{profile_class} class."], 'peadm/pe-master-group-missing')
+        expect(msg).not_to include('SECRET')
+      end
+
+      # The only place a group named PE Master is not used is when it is not where PE Master is.
+      it 'names a group called PE Master that is not under the PE Infrastructure group, saying it was not used' do
+        elsewhere = { 'id' => 'elsewhere', 'name' => 'PE Master', 'parent' => all_nodes, 'classes' => secret_profile }
+        stub_groups([infra, elsewhere])
+
+        msg = expect_error(["has no node group directly under the PE Infrastructure group 'PE Infrastructure' (infra)",
+                            "A node group named 'PE Master' that is not directly under it was not used: 'PE Master' (elsewhere)."],
+                           'peadm/pe-master-group-missing')
+        expect(msg).not_to include('SECRET')
+      end
+
+      # Several groups under PE Infrastructure qualify. The task chooses only a
+      # group that is both named PE Master and has the class (what PE creates),
+      # and only if there is exactly one; the others are named. Anything else
+      # could be a group made to be taken for PE Master, so it stops.
+      context 'when several of its children qualify' do
+        let(:other) { master(name: 'Backup Master', id: 'other', classes: secret_profile) }
+        let(:third) { master(name: 'Third Master', id: 'third', classes: secret_profile) }
+        let(:note) do
+          "Using 'PE Master' (master) as the PE Master node group; also directly under the PE Infrastructure group with the #{profile_class} " \
+            "class or named 'PE Master', and not used: 'Backup Master' (other), 'Third Master' (third)."
+        end
+
+        [[:before, 'first'], [:after, 'last']].each do |where, label|
+          it "uses the one named PE Master that has the class, when it is #{label} in the list, and names the others, without their data" do
+            others = [other, third]
+            stub_groups([infra] + ((where == :before) ? [master] + others : others + [master]))
+
+            output, status, stderr = run_task_and_stderr
+
+            expect(status).to be_nil
+            expect(JSON.parse(output.first)).to eq(carried_settings.merge('warnings' => [note]))
+            expect(stderr).to eq("#{note}\n")
+            expect(stderr + output.first).not_to include('SECRET')
+          end
+        end
+
+        # S3: the one named PE Master that has the class wins, even over a renamed
+        # group that has it, so the name PE Master has to stay with the real group.
+        it 'uses the one named PE Master that has the class over a renamed group that has it, and says which it did not use' do
+          stub_groups([infra, master(name: 'Primary Servers', id: 'real'), master(classes: secret_profile, id: 'named')])
+
+          output, status, stderr = run_task_and_stderr
+
+          expect(status).to be_nil
+          expect(stderr).to include("Using 'PE Master' (named)").and include("not used: 'Primary Servers' (real)")
+          expect(JSON.parse(output.first)['warnings']).to eq([stderr.chomp])
+        end
+
+        # A group that has the class must not outrank a PE Master group that has none...
+        it 'fails when the one named PE Master has no class and another group has it, without their data' do
+          stub_groups([infra, master(classes: {}), other])
+
+          msg = expect_error(["has more than one possible PE Master node group: 'PE Master' (master), 'Backup Master' (other).",
+                              "exactly one of them is both named 'PE Master' and has the #{profile_class} class"],
+                             'peadm/pe-master-group-ambiguous')
+          expect(msg).not_to include('SECRET')
+        end
+
+        # ...and a group that took the name PE Master, without the class, must not take the place of a renamed one that has it.
+        it 'fails when the one named PE Master has no class, and a renamed group has it' do
+          stub_groups([infra, master(name: 'Primary Servers', id: 'real'), master(classes: {}, id: 'named')])
+
+          expect_error(["has more than one possible PE Master node group: 'Primary Servers' (real), 'PE Master' (named)."], 'peadm/pe-master-group-ambiguous')
+        end
+
+        it 'fails, naming them, when none of them is named PE Master, without their data' do
+          stub_groups([infra, master(name: 'Primary A', classes: secret_profile), master(name: 'Primary B', id: 'other', classes: secret_profile)])
+
+          msg = expect_error(["The classifier at #{url} has more than one possible PE Master node group: 'Primary A' (master), 'Primary B' (other).",
+                              "Rename the groups that are not the PE Master group and, if they should not have the #{profile_class} class, remove it from them."],
+                             'peadm/pe-master-group-ambiguous')
+          expect(msg).not_to include('SECRET')
+        end
+
+        it 'fails when more than one of them is named PE Master and has the class' do
+          stub_groups([infra, master, master(id: 'master2', classes: secret_profile)])
+
+          msg = expect_error(["has more than one possible PE Master node group: 'PE Master' (master), 'PE Master' (master2)."], 'peadm/pe-master-group-ambiguous')
+          expect(msg).not_to include('SECRET')
+        end
+
+        it 'lists at most five of them' do
+          groups = (1..8).map { |n| master(name: "Group #{n}", id: "g#{n}") }
+          stub_groups([infra] + groups)
+
+          msg = expect_error(['has more than one possible PE Master node group:'], 'peadm/pe-master-group-ambiguous')
+          expect(msg).to include("'Group 5' (g5) and 3 more.")
+          expect(msg).not_to include('Group 6')
+        end
+      end
+
+      # Node group names are free text: what is printed is one line, without
+      # control or format characters (escape sequences, line and bidirectional
+      # controls), of at most 100 characters, and never the data of a name that
+      # is not text.
+      describe 'how a group name is shown' do
+        {
+          'control characters'              => ["A\nB\e[31mC", "'A B [31mC'"],
+          'line and bidirectional controls' => ["A\u2028B\u202EC", "'A B C'"],
+          'more than 100 characters'        => ['x' * 5000, "'#{'x' * 100}'"],
+          'a Hash instead of text'          => [{ 'r10k_remote' => 'https://user:SECRET@git.example.com/x.git' }, "'<Hash>'"],
+          'no name'                         => [nil, "''"],
+        }.each do |what, (name, shown)|
+          it "shows a name with #{what} as #{shown}, in a note, an error, warnings and stderr" do
+            stub_groups([infra, master(name: name, id: 'real')])
+            output, status, stderr = run_task_and_stderr
+
+            expect(status).to be_nil
+            note = "The Code Manager settings are read from the node group #{shown} (real), which is directly under the PE Infrastructure group " \
+                   "and has the #{profile_class} class, not from a node group named 'PE Master'."
+            expect(stderr).to eq("#{note}\n")
+            expect(JSON.parse(output.first)['warnings']).to eq([note])
+            expect(stderr + output.first).not_to include('SECRET')
+
+            stub_groups([infra, master(name: name, id: 'real'), master(name: 'Other', id: 'other')])
+            msg = expect_error(["more than one possible PE Master node group: #{shown} (real), 'Other' (other)."], 'peadm/pe-master-group-ambiguous')
+            expect(msg).not_to include('SECRET')
+          end
+        end
+
+        # to_json refuses such bytes, so the response is built by hand.
+        it 'shows a name with bytes that are not UTF-8 with a ? in their place' do
+          body = [infra, master(name: 'Pri-BAD-mary', id: 'real')].to_json.b.sub('-BAD-', "\xFF".b).force_encoding('UTF-8')
+          stub_response(Net::HTTPOK, body)
+
+          output, status, stderr = run_task_and_stderr
+
+          expect(status).to be_nil
+          expect(stderr).to include("the node group 'Pri?mary' (real)")
+          expect(JSON.parse(output.first)['warnings'].first).to include("'Pri?mary' (real)")
+        end
+
+        it 'shows a group with no id as (no id)' do
+          stub_groups([infra, master(name: 'A', id: nil), master(name: 'B', id: 'b')])
+
+          expect_error(["more than one possible PE Master node group: 'A' (no id), 'B' (b)."], 'peadm/pe-master-group-ambiguous')
+        end
+      end
+    end
+
+    context 'when several groups under All Nodes have the puppet_enterprise class' do
+      let(:other_infra) { { 'id' => 'other-infra', 'name' => 'Other Group', 'parent' => all_nodes, 'classes' => { 'puppet_enterprise' => {} } } }
+
+      it 'uses the one named PE Infrastructure, and says so' do
+        stub_groups([other_infra, infra, master])
+
+        expect_carried_settings_with("Using 'PE Infrastructure' (infra) as the PE Infrastructure node group; also directly under All Nodes with the " \
+                                     "puppet_enterprise class, and not used: 'Other Group' (other-infra).")
+      end
+
+      context 'and none is named PE Infrastructure' do
+        let(:reason) do
+          'several node groups directly under All Nodes have the puppet_enterprise class and none is named \'PE Infrastructure\': ' \
+            "'Other Group' (other-infra), 'Our Infrastructure' (infra)"
+        end
+
+        it 'still reads the group named PE Master, and says it could not tell which is the PE Infrastructure group' do
+          stub_groups([other_infra, infra(name: 'Our Infrastructure'), master])
+
+          expect_carried_settings_with("Could not identify the PE Infrastructure node group: #{reason}. Only a node group named 'PE Master' is looked for.")
+        end
+
+        it 'fails, saying why, when the PE Master group has been renamed' do
+          stub_groups([other_infra, infra(name: 'Our Infrastructure'), master(name: 'Primary Servers')])
+
+          expect_error(["The classifier at #{url} has no 'PE Master' node group.", "The PE Infrastructure group could not be identified (#{reason})"],
+                       'peadm/pe-master-group-missing')
+        end
+      end
+
+      it 'says several are named PE Infrastructure when that is why it cannot choose' do
+        twin = other_infra.merge('name' => 'PE Infrastructure')
+        stub_groups([twin, infra, master])
+
+        output, status, stderr = run_task_and_stderr
+
+        expect(status).to be_nil
+        expect(JSON.parse(output.first)['_sensitive']).to eq('settings' => carried)
+        expect(stderr).to include("and several are named 'PE Infrastructure': 'PE Infrastructure' (other-infra), 'PE Infrastructure' (infra)")
+      end
+    end
+
+    # Without a PE Infrastructure group to look under, only a group named PE
+    # Master is looked for, as when that was all that was looked for.
+    context 'when the PE Infrastructure group cannot be identified' do
+      it 'reads the group named PE Master, without saying anything when no group has the class under All Nodes' do
+        stub_groups([{ 'id' => 'plain', 'name' => 'Some Group', 'parent' => all_nodes, 'classes' => {} }, master])
+
+        output, status, stderr = run_task_and_stderr
+
+        expect(status).to be_nil
+        expect(JSON.parse(output.first)).to eq(carried_settings)
+        expect(stderr).to be_empty
+      end
+
+      it 'does not take a group under All Nodes without the puppet_enterprise class for it' do
+        not_infra = { 'id' => 'infra', 'name' => 'Custom Group', 'parent' => all_nodes, 'classes' => {} }
+        stub_groups([not_infra, master(name: 'Primary Servers')])
+
+        expect_error(["The classifier at #{url} has no 'PE Master' node group.",
+                      'The PE Infrastructure group could not be identified (no node group directly under All Nodes has the puppet_enterprise class and an id)'],
+                     'peadm/pe-master-group-missing')
+      end
+
+      it 'does not take a group without an id for it' do
+        no_id = { 'name' => 'PE Infrastructure', 'parent' => all_nodes, 'classes' => { 'puppet_enterprise' => {} } }
+        decoy = { 'id' => 'decoy', 'name' => 'Decoy', 'classes' => secret_profile }
+        stub_groups([no_id, decoy])
+
+        msg = expect_error(["The classifier at #{url} has no 'PE Master' node group."], 'peadm/pe-master-group-missing')
+        expect(msg).not_to include('SECRET')
+      end
+
+      # Without a PE Infrastructure group there is nothing to tell them apart by, not even a class.
+      it 'fails, saying why it could not be identified, when several groups are named PE Master and only one has the class' do
+        with_secret = { 'id' => 'b', 'name' => 'PE Master', 'classes' => {}, 'config_data' => secret_profile }
+        stub_groups([{ 'id' => 'a', 'name' => 'PE Master', 'classes' => profile(carried) }, with_secret])
+
+        msg = expect_error(["The classifier at #{url} has more than one node group named 'PE Master': a, b.",
+                            'The PE Infrastructure group could not be identified (no node group directly under All Nodes has the puppet_enterprise class and an id)'],
+                           'peadm/pe-master-group-ambiguous')
+        expect(msg).not_to include('SECRET')
+      end
+    end
+  end
+
   it 'fails with only the _error JSON on stdout when the classifier returns an error' do
     stub_response(Net::HTTPServiceUnavailable, 'classifier is down')
 
