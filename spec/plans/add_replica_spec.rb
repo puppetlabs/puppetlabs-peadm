@@ -127,6 +127,34 @@ describe 'peadm::add_replica' do
       expect(result.value.msg).not_to match(%r{RBAC token})
     end
 
+    # The enable step's own error message used to be unreachable: a misplaced
+    # heredoc flag made the plan fail with "Resource type not found: L" instead.
+    it 'fails and surfaces the error when the replica is provisioned but cannot be enabled' do
+      allow_standard_non_returning_calls
+      expect_task('peadm::code_manager_enabled').always_return(code_manager_enabled)
+      expect_task('peadm::get_peadm_config').always_return(cfg)
+      expect_task('peadm::cert_data').always_return(certdata).be_called_times(4)
+      expect_task('peadm::cert_valid_status').always_return(certstatus)
+      expect_task('package').always_return({ 'status' => 'uninstalled' })
+      expect_plan('peadm::util::copy_file').be_called_times(5)
+      expect_task('peadm::provision_replica').be_called_times(2).return do |targets:, params:, **_kwargs|
+        Bolt::ResultSet.new(targets.map do |target|
+          if params['action'] == 'enable'
+            Bolt::Result.new(target, error: { 'msg' => 'These services are not running', 'kind' => 'puppetlabs.tasks/task-error' })
+          else
+            Bolt::Result.new(target, value: {})
+          end
+        end)
+      end
+
+      expect_out_verbose.with_params('Current config is...')
+      expect_out_verbose.with_params('Updating classification to...')
+      result = run_plan('peadm::add_replica', params)
+      expect(result).not_to be_ok
+      expect(result.value.msg).to match(%r{peadm::provision_replica \(enable\) failed; the replica was provisioned but not enabled})
+      expect(result.value.msg).to match(%r{These services are not running})
+    end
+
     it 'retries provision_replica once and succeeds after a transient orchestrator connection-closed error' do
       allow_standard_non_returning_calls
       expect_task('peadm::code_manager_enabled').always_return(code_manager_enabled)
