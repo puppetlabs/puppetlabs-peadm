@@ -26,7 +26,7 @@ Gemfile:
       # defaults.
       - gem: openssl
         version: < 4
-        condition: "Gem::Version.new(RUBY_VERSION.dup) < Gem::Version.new('4.0.0')"
+        condition: Gem::Version.new(RUBY_VERSION.dup) < Gem::Version.new('4.0.0')
       - gem: simplecov-cobertura
         version: ~> 3.2
 Rakefile:
