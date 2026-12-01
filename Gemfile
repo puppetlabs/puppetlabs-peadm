@@ -53,6 +53,8 @@ group :development do
   gem "rb-readline", '= 0.5.5',                  require: false, platforms: [:mswin, :mingw, :x64_mingw]
   gem "bolt", '>= 4.0.0',                        require: false
   gem "github_changelog_generator", '1.16.4',    require: false
+  gem "octokit", '4.21.0',                       require: false if Gem::Version.new(RUBY_VERSION.dup) >= Gem::Version.new('4.0.0')
+  gem "orchestrator_client", '< 0.7.1',          require: false if Gem::Version.new(RUBY_VERSION.dup) >= Gem::Version.new('4.0.0')
   gem "yard", '>= 0.9.44',                       require: false
   gem "openssl", '< 4',                          require: false if Gem::Version.new(RUBY_VERSION.dup) < Gem::Version.new('4.0.0')
 end
