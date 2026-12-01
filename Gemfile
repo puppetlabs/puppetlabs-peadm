@@ -55,13 +55,14 @@ group :development do
   gem "github_changelog_generator", '1.16.4',    require: false
   gem "octokit", '4.21.0',                       require: false
   gem "orchestrator_client", '< 0.7.1',          require: false
+  gem "yard", '>= 0.9.44',                       require: false
 end
 group :system_tests do
   gem "puppet_litmus", '~> 2.0', require: false, platforms: [:ruby, :x64_mingw]
   gem "serverspec", '~> 2.41',   require: false
 end
 group :release_prep do
-  gem "puppet-strings", '~> 4.0',         require: false
+  gem "puppet-strings", '~> 4.0', '!= 4.1.3', require: false
   gem "puppetlabs_spec_helper", '~> 6.0', require: false
 end
 
