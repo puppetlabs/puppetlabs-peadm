@@ -24,6 +24,7 @@ The plan accepts the following parameters:
 * _\<download_mode\>_ - [Optional] How the PE installer reaches the new hosts: `direct` (default) or `bolthost` 
 * _\<pe_installer_source\>_ - [Optional] URL of the PE installer for the old primary's PE version 
 * _\<upgrade_pe_installer_source\>_ - [Optional] URL of the PE installer for `upgrade_version` 
+* _\<keep_backup\>_ - [Optional] Keep the copies of the migration backup on the Bolt controller and the new primary after a successful migration. See [Migration backup](#migration-backup) 
 
 To perform a basic migration from one PE primary server to another run the following command: 
 ``` 
@@ -55,6 +56,7 @@ Please note, the optional parameters and values of the plan are as follows.
 | `download_mode` | `direct` | How the PE installer reaches the new hosts, for both the install and the optional upgrade. `direct` has each new host download the installer itself. `bolthost` downloads the installer to the machine running Bolt and uploads it to the new hosts (for example over SSH), so the new hosts don't need internet access. `bolthost` can't be used with the `pcp` transport. |
 | `pe_installer_source` | `undef` | URL to download the PE installer from for the old primary's PE version (the version the new primary is first installed at), e.g. an internal mirror. By default the standard public source is used. |
 | `upgrade_pe_installer_source` | `undef` | URL to download the PE installer from for `upgrade_version`. Only used when `upgrade_version` is set. By default the standard public source is used. |
+| `keep_backup` | `false` | By default, the copies of the migration backup on the Bolt controller and the new primary are deleted when the migration succeeds. Set to `true` to keep them. See [Migration backup](#migration-backup). |
 
 Both installer URLs must end in the standard file name, `puppet-enterprise-<version>-<platform>.tar.gz`, with no query string: `<version>` is the old primary's PE version for `pe_installer_source` and `upgrade_version` for `upgrade_pe_installer_source`, and `<platform>` is the new primary's platform. Before taking the backup, `migrate` checks the file names and checks that each installer can be downloaded from where it will be downloaded (the new hosts, or the Bolt machine with `download_mode=bolthost`), so a wrong URL or missing network access fails the plan before anything has changed. The download check is skipped when the Bolt machine runs Windows.
 
@@ -99,6 +101,41 @@ upgrade_pe_installer_source=https://mirror.example.com/pe/puppet-enterprise-2025
 ```
 
 **Note:** on a Windows Bolt machine, PEADM downloads the installer without checking the server's TLS certificate or the installer's signature. If you run Bolt on Windows, pre-stage installers you have verified, or use a Linux or macOS Bolt machine.
+
+### Migration backup
+
+`migrate` backs up the old primary with `peadm::backup` (`backup_type => migration`) and restores that backup on the new primary. The backup holds PE secrets, including the CA, so treat every copy of it as sensitive. There are three copies:
+
+* on the old primary, as `/tmp/pe-backup-<timestamp>.tar.gz`;
+* on the Bolt controller, in the Bolt project's `downloads/backup/<old primary>/` directory;
+* on the new primary, as `/tmp/pe-backup-<timestamp>.tar.gz`, which `peadm::restore` also unpacks to `/tmp/pe-backup-<timestamp>/`.
+
+The plan prints where the backup is as soon as it exists on the old primary, and where every copy is before it uploads the backup to the new primary. `peadm::restore` removes the directory it unpacks the backup to when it succeeds; if it fails, that directory is left on the new primary and the plan says where it is. When the migration succeeds, it deletes the copies on the Bolt controller and the new primary, and prints each one it removed. Set `keep_backup` to `true` to keep them; the plan then lists them again at the end. The old primary's copy is never deleted: the plan says where it is, so you can delete it or archive it somewhere safe. If the migration fails, nothing is deleted, so you can retry or clean up using the locations printed earlier.
+
+If a copy cannot be deleted, the migration has still finished, but the plan fails with the error kind `peadm/backup-cleanup-failed` and names each copy that is left. Delete them yourself.
+
+### Code Manager
+
+The new primary keeps the PE Master node group from its own install, not the old one, so `migrate` carries the old primary's Code Manager remote across. It reads these `puppet_enterprise::profile::master` settings from the old PE Master node group, as class parameters or, failing that, configuration data:
+
+* `r10k_remote`
+* `r10k_private_key`
+* `r10k_known_hosts`, a list of entries that each have a `name`, `type` and `key`, all non-empty text (other attributes, such as `target`, are allowed). It is taken from the old primary's `pe.conf` if the node group does not set it. PE's installer does not copy this setting from `pe.conf` into the node group, so a primary installed with `peadm::install`'s `r10k_known_hosts` has it only in `pe.conf`.
+* `r10k_git_provider`
+
+**Which node group is read.** `migrate` finds the old primary's PE Master node group by where it is and what it has, so a renamed group is found if it has the `puppet_enterprise::profile::master` class. When the PE Infrastructure group can be identified (the node group directly under All Nodes that has the `puppet_enterprise` class; if several have it, the one named `PE Infrastructure`), the PE Master group is one of its direct children: one that has the `puppet_enterprise::profile::master` class, or one that is named `PE Master` (a PE Master group that has no such class). Compiler groups that have the class are below PE Master, not direct children. A group named `PE Master` that is not a direct child of the PE Infrastructure group is not used. If the PE Infrastructure group cannot be identified, only a node group named `PE Master` is looked for.
+
+If several children qualify, `migrate` uses the one that is both named `PE Master` and has the class, but only if exactly one is. A group that is named `PE Master` and has the class is used even when a renamed group has the class too, so keep that name for the real PE Master group only. In any other case the plan stops, because a group made to be taken for PE Master must not be used quietly, and it names the groups. It also stops when no group qualifies, and when several groups are named `PE Master` and the PE Infrastructure group cannot be identified. The plan fails with the error kind `peadm/code-manager-settings-unreadable`; the task's own kind, `peadm/pe-master-group-ambiguous` or `peadm/pe-master-group-missing`, is in `details.task_error_kind`, and the message says what it looked for.
+
+When the group it reads is not named `PE Master`, when it chose between several, or when several groups could be the PE Infrastructure group, the plan prints a message beginning `Warning:` that says so, before it checks the settings, and prints one again when the migration finishes. (The task also writes it to stderr, which Bolt shows only with `--stream`.)
+
+`migrate` passes the settings above to `peadm::install` as `pe_conf_data`, so they are written to the new primary's `pe.conf` and PE configures Code Manager with them at install. If `r10k_private_key` is set, the key file is copied from the old primary to the same path on the new primary, through the Bolt project's `downloads` directory. Its directory is created if it does not exist, and the key is set to mode 0600; PE then gives it to the `pe-puppet` user at install. The key can be at any absolute path, and the plan replaces any file already at that path on the new primary, so check `r10k_private_key` on the old primary first. The local copy is deleted afterwards, whether or not the copy to the new primary works; if it cannot be deleted, the plan stops and names it. If the run is interrupted, or the download itself fails, check `downloads/code-manager-key` in the Bolt project and delete anything left there.
+
+This happens before the backup. The plan stops if it cannot find or read the old PE Master node group, if any of the settings above has a value of the wrong type (the error names the setting, where it was read from and what was expected), or if the deploy key cannot be copied or its local copy deleted. Nothing has been backed up or installed at that point, though after a failed key copy or local delete the key or its directory may already be on the new primary. Fix the cause and run `migrate` again.
+
+Other Code Manager settings on the old PE Master node group are not carried across. These are the other `r10k_*` and `code_manager_*` settings of `puppet_enterprise::profile::master` (for example `r10k_proxy` or `r10k_postrun`), and any configuration data for `puppet_enterprise::master::code_manager` or `puppet_enterprise::master::code_management`. `code_manager_auto_configure` is the exception: `migrate` always turns Code Manager on. The plan prints a message beginning `Warning:` naming each setting it does not carry, and names them again when the migration finishes. Set them on the new primary after the migration. Apart from `r10k_known_hosts`, the old primary's `pe.conf` is not read for Code Manager settings: PE copies the ones it uses from `pe.conf` into the PE Master node group at install. Settings kept elsewhere, such as Hiera data in your control repository, are not read either. Hiera data in the control repository comes back with your code once you deploy it, if the remote carried across is that repository; check those settings after the first deploy.
+
+The plan's own messages name settings but do not print the remote URL, known hosts or git provider (a failed key copy, or a failed delete of its local copy, names the key's path). The task that reads the settings returns them as sensitive values, which Bolt hides in its output, except with `--stream`, which prints the task's raw output first. The settings are then passed to `peadm::install` as plain text, as they would be if you supplied them to `peadm::install` yourself, so they can appear in `bolt-debug.log` and in `-v` output. If your r10k remote URL holds a credential, protect that log and any captured output, and avoid `--stream`.
 
 ## What exactly is migrated? 
  

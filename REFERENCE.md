@@ -28,6 +28,7 @@ primary_host vs replica_host) the node was passed as.
 * [`peadm::check_version_and_known_hosts`](#peadm--check_version_and_known_hosts): Checks PE verison and warns about setting r10k_known_hosts
 * [`peadm::convert_hash`](#peadm--convert_hash): converts two arrays into hash
 * [`peadm::convert_status`](#peadm--convert_status): Transforms a value in a human readable status with or without colors
+* [`peadm::delete_local_file`](#peadm--delete_local_file): Deletes a file on the machine running Bolt, returning a failure as text instead of raising it.
 * [`peadm::determine_status`](#peadm--determine_status): Produces a summarized hash of the given status data
 * [`peadm::fail_on_transport`](#peadm--fail_on_transport): Fails if any nodes have the chosen transport.  Useful for excluding PCP when it's not appopriate
 * [`peadm::file_content_upload`](#peadm--file_content_upload)
@@ -80,6 +81,7 @@ before they get overwritten by a classification reassertion
 * [`download`](#download): Download a file using curl
 * [`enable_replica`](#enable_replica): Execute the enable replica puppet command
 * [`filesize`](#filesize): Return the size of a file in bytes
+* [`get_code_manager_config`](#get_code_manager_config): Run on a PE primary to read the Code Manager settings of the PE Master node group, for peadm::migrate.
 * [`get_group_rules`](#get_group_rules): Run on a PE primary node to return the rules currently applied to the PE Infrastructure Agent group
 * [`get_peadm_config`](#get_peadm_config): Run on a PE primary node to return the currently configured PEAdm parameters
 * [`get_psql_version`](#get_psql_version): Run on a PE PSQL node to return the major version of the PSQL server currently installed
@@ -544,6 +546,25 @@ the total number of services, used only when the status is an integer
 Data type: `Optional[Boolean]`
 
 Adds colors to the status, defaults to true
+
+### <a name="peadm--delete_local_file"></a>`peadm::delete_local_file`
+
+Type: Ruby 4.x API
+
+Deletes a file on the machine running Bolt, returning a failure as text instead of raising it.
+
+#### `peadm::delete_local_file(String[1] $path)`
+
+The peadm::delete_local_file function.
+
+Returns: `Variant[Undef, String[1]]` Nothing if the file is gone, or why it could not be deleted. The
+text names the path, which is no secret.
+
+##### `path`
+
+Data type: `String[1]`
+
+The file to delete.
 
 ### <a name="peadm--determine_status"></a>`peadm::determine_status`
 
@@ -1408,6 +1429,12 @@ Return the size of a file in bytes
 Data type: `String`
 
 Path to the file to return the size of
+
+### <a name="get_code_manager_config"></a>`get_code_manager_config`
+
+Run on a PE primary to read the Code Manager settings of the PE Master node group, for peadm::migrate.
+
+**Supports noop?** false
 
 ### <a name="get_group_rules"></a>`get_group_rules`
 
@@ -2629,7 +2656,9 @@ Default value: `'1y'`
 
 ### <a name="peadm--migrate"></a>`peadm::migrate`
 
-Migrate a PE installation to new host(s)
+Migrates a PE installation to new host(s). The old primary's Code Manager
+r10k settings (remote, deploy key, known hosts, git provider) are carried
+across to the new primary; see documentation/migration/migrating.md.
 
 #### Parameters
 
@@ -2646,6 +2675,7 @@ The following parameters are available in the `peadm::migrate` plan:
 * [`download_mode`](#-peadm--migrate--download_mode)
 * [`pe_installer_source`](#-peadm--migrate--pe_installer_source)
 * [`upgrade_pe_installer_source`](#-peadm--migrate--upgrade_pe_installer_source)
+* [`keep_backup`](#-peadm--migrate--keep_backup)
 
 ##### <a name="-peadm--migrate--old_primary_host"></a>`old_primary_host`
 
@@ -2751,6 +2781,20 @@ Optional URL of the PE installer for upgrade_version. Only used when
 upgrade_version is set. Defaults to the standard public source.
 
 Default value: `undef`
+
+##### <a name="-peadm--migrate--keep_backup"></a>`keep_backup`
+
+Data type: `Boolean`
+
+The migration backup holds PE secrets. It is downloaded to the Bolt
+project's downloads/backup directory and uploaded to /tmp on the new
+primary, where peadm::restore also unpacks it and removes the unpacked
+directory itself when it succeeds. When the migration succeeds, the
+copies on this machine and the new primary are deleted unless this is
+true. The old primary's copy is always kept, and the plan says where it
+is. If the migration fails, nothing is deleted.
+
+Default value: `false`
 
 ### <a name="peadm--modify_certificate"></a>`peadm::modify_certificate`
 
