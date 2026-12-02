@@ -24,10 +24,10 @@ Gemfile:
       # gem and libcurl headers. Drop these once r10k 4.x resolves on Ruby 4.
       - gem: octokit
         version: 4.21.0
-        condition: "Gem::Version.new(RUBY_VERSION.dup) >= Gem::Version.new('4.0.0')"
+        condition: Gem::Version.new(RUBY_VERSION.dup) >= Gem::Version.new('4.0.0')
       - gem: orchestrator_client
         version: < 0.7.1
-        condition: "Gem::Version.new(RUBY_VERSION.dup) >= Gem::Version.new('4.0.0')"
+        condition: Gem::Version.new(RUBY_VERSION.dup) >= Gem::Version.new('4.0.0')
       # The openssl 4.x gem freezes OpenSSL::SSL::SSLContext::DEFAULT_PARAMS, which
       # the Puppet 8 monkey patch (puppet's lib/puppet/util/monkey_patches.rb) modifies, so
       # puppet 8.10 raises FrozenError on load. r10k 4.x pulls openssl in with no
