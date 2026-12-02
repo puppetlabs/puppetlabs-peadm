@@ -1,9 +1,14 @@
 # @summary Restore puppet primary configuration
 #
 # @param targets This should be the primary puppetserver for the puppet cluster
-# @param restore_type Choose from `recovery`, `recovery-db` and `custom`
+# @param restore_type Choose from `recovery`, `recovery-db`, `custom` and `migration`
 # @param restore A hash of custom backup options, see the peadm::recovery_opts_default() function for the default values
 # @param input_file The file containing the backup to restore from
+# @param console_password
+#   The console admin password of the primary the backup was taken from.
+#   Required when restore_type is `migration`: that restore puts the backed-up
+#   RBAC database in place and then requests an RBAC token with this password.
+#   The other restore types don't use it.
 # @example 
 #   bolt plan run peadm::restore -t primary1.example.com input_file=/tmp/peadm-backup.tar.gz
 #
@@ -20,10 +25,21 @@ plan peadm::restore (
   # Path to the recovery tarball
   Pattern[/.*\.tar\.gz$/] $input_file,
 
-  # Console password for restored system
+  # Console admin password of the backed-up primary (required for migration)
   Optional[String] $console_password = undef,
 ) {
   peadm::assert_supported_bolt_version()
+
+  # A migration restore always restores PuppetDB (peadm::migration_opts_default),
+  # so it requests an RBAC token with console_password near the end of the run,
+  # after the classification, certificates and databases have been replaced.
+  # Check the password before changing anything on the target.
+  if $restore_type == 'migration' and $console_password !~ Pattern[/\S/] {
+    fail_plan(
+      "console_password is required with restore_type=migration: pass the backed-up primary's console admin password, which the restore uses to request an RBAC token",
+      'peadm/missing-console-password',
+    )
+  }
 
   $recovery_directory = "${dirname($input_file)}/${basename($input_file, '.tar.gz')}"
 # lint:ignore:strict_indent
