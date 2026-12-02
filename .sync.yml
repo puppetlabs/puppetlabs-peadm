@@ -1,9 +1,18 @@
 ---
 Gemfile:
+  overrides:
+    # puppet-strings 4.1.3 caps yard below 0.9.37, which has two known CVEs
+    # (CVE-2026-49342, CVE-2026-41493). Bolt 4.0.0 caps puppet-strings below 5.0,
+    # so skip 4.1.3 and let yard float to a fixed release. Remove the exclusion
+    # if Bolt allows puppet-strings 5.x later.
+    - gem: puppet-strings
+      version: [~> 4.0, '!= 4.1.3']
   required:
     :development:
       - gem: bolt
         version: '>= 3.10.0'
+      - gem: yard
+        version: '>= 0.9.44'
   optional:
     :development:
       - gem: github_changelog_generator
