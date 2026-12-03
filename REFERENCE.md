@@ -16,6 +16,8 @@
 
 ### Functions
 
+* [`peadm::app_db_opts`](#peadm--app_db_opts): Recovery option names of the app databases that exist for a PE version
+* [`peadm::app_db_secret_services`](#peadm--app_db_secret_services): App database options whose data is encrypted with a service's secret keys, mapped to that service
 * [`peadm::assert_supported_architecture`](#peadm--assert_supported_architecture): Assert that the architecture given is a supported one
 * [`peadm::assert_supported_bolt_version`](#peadm--assert_supported_bolt_version): Assert that the Bolt executable running PEAdm is a supported version
 * [`peadm::assert_supported_pe_version`](#peadm--assert_supported_pe_version): Assert that the PE version given is supported by PEAdm
@@ -44,6 +46,7 @@ primary_host vs replica_host) the node was passed as.
 * [`peadm::node_manager_yaml_location`](#peadm--node_manager_yaml_location)
 * [`peadm::oid`](#peadm--oid)
 * [`peadm::pe_db_names`](#peadm--pe_db_names)
+* [`peadm::pe_version_known`](#peadm--pe_version_known): Whether a PE version string can be used to decide which databases exist
 * [`peadm::plan_step`](#peadm--plan_step)
 * [`peadm::recovery_opts_all`](#peadm--recovery_opts_all)
 * [`peadm::recovery_opts_default`](#peadm--recovery_opts_default)
@@ -164,6 +167,78 @@ fails the plan before anything has been changed.
 * `peadm::util::update_db_setting`: Make updates to PuppetDB database settings
 
 ## Functions
+
+### <a name="peadm--app_db_opts"></a>`peadm::app_db_opts`
+
+Type: Puppet Language
+
+Backup and restore handle these databases generically: one `pg_dump` /
+`pg_restore` per database, named `pe-<option>`. The list is derived from
+`peadm::pe_db_names`, the version-gated source of truth for the PE databases,
+so there is no second list of app databases to keep in sync. A database added
+there still needs an option of the same name in `Peadm::Recovery_opts` and in
+the `peadm::recovery_opts_*` and `peadm::migration_opts_default` functions,
+which the spec for this function checks.
+
+The databases with their own handling are left out: `activity`, `classifier`,
+`orchestrator`, `rbac` and `ca` have their own recovery options (`classifier`
+goes through the classification API and `ca` has its own handling), and
+`puppetdb` is not in `peadm::pe_db_names`. The option name is the database
+name without the `pe-` prefix, which is why some are hyphenated.
+
+A CI or release candidate build has a suffix after the version
+(`2026.1.0-rc3-44-g4f2ca9f`). A semantic version range never matches a
+pre-release, so the suffix is dropped and the build is treated as the release
+it leads up to: its databases are those of that release.
+
+#### `peadm::app_db_opts(Optional[String] $pe_ver = undef)`
+
+Backup and restore handle these databases generically: one `pg_dump` /
+`pg_restore` per database, named `pe-<option>`. The list is derived from
+`peadm::pe_db_names`, the version-gated source of truth for the PE databases,
+so there is no second list of app databases to keep in sync. A database added
+there still needs an option of the same name in `Peadm::Recovery_opts` and in
+the `peadm::recovery_opts_*` and `peadm::migration_opts_default` functions,
+which the spec for this function checks.
+
+The databases with their own handling are left out: `activity`, `classifier`,
+`orchestrator`, `rbac` and `ca` have their own recovery options (`classifier`
+goes through the classification API and `ca` has its own handling), and
+`puppetdb` is not in `peadm::pe_db_names`. The option name is the database
+name without the `pe-` prefix, which is why some are hyphenated.
+
+A CI or release candidate build has a suffix after the version
+(`2026.1.0-rc3-44-g4f2ca9f`). A semantic version range never matches a
+pre-release, so the suffix is dropped and the build is treated as the release
+it leads up to: its databases are those of that release.
+
+Returns: `Array[String]` The recovery option names, e.g. `['inventory', 'hac', 'patching']`. Empty when the version is unknown.
+
+##### `pe_ver`
+
+Data type: `Optional[String]`
+
+The PE version of the cluster, or undef when it is unknown (an empty or unparseable string counts as unknown, see `peadm::pe_version_known`)
+
+### <a name="peadm--app_db_secret_services"></a>`peadm::app_db_secret_services`
+
+Type: Puppet Language
+
+`puppet-backup` does not save these keys, so backup and restore copy the keys of
+a service together with the dump of its database. The services are the ones
+`peadm::secret_key_services` lists that have an app database. The keys of
+`console-services` and `orchestration-services` go with the `rbac` and
+`orchestrator` options instead.
+
+#### `peadm::app_db_secret_services()`
+
+`puppet-backup` does not save these keys, so backup and restore copy the keys of
+a service together with the dump of its database. The services are the ones
+`peadm::secret_key_services` lists that have an app database. The keys of
+`console-services` and `orchestration-services` go with the `rbac` and
+`orchestrator` options instead.
+
+Returns: `Hash[String, String]` A hash of recovery option name => service name
 
 ### <a name="peadm--assert_supported_architecture"></a>`peadm::assert_supported_architecture`
 
@@ -976,6 +1051,32 @@ Data type: `String`
 
 
 
+### <a name="peadm--pe_version_known"></a>`peadm::pe_version_known`
+
+Type: Puppet Language
+
+Backup and restore choose the app databases by PE version. A version that is
+missing (undef), empty (an empty `pe_build` file) or not of the form
+`X.Y.Z[suffix]` cannot be used for that, and is treated as unknown: the plans
+then warn instead of silently skipping the app databases. A CI or release
+candidate suffix (`2026.1.0-rc3-44-g4f2ca9f`) is fine.
+
+#### `peadm::pe_version_known(Optional[String] $pe_ver = undef)`
+
+Backup and restore choose the app databases by PE version. A version that is
+missing (undef), empty (an empty `pe_build` file) or not of the form
+`X.Y.Z[suffix]` cannot be used for that, and is treated as unknown: the plans
+then warn instead of silently skipping the app databases. A CI or release
+candidate suffix (`2026.1.0-rc3-44-g4f2ca9f`) is fine.
+
+Returns: `Boolean` `true` when the version starts with `X.Y.Z`
+
+##### `pe_ver`
+
+Data type: `Optional[String]`
+
+The PE version string, or undef
+
 ### <a name="peadm--plan_step"></a>`peadm::plan_step`
 
 Type: Ruby 4.x API
@@ -1057,11 +1158,11 @@ Maximum length of the returned string.
 
 Type: Puppet Language
 
-puppet-backup does not include these, so a recovery backup copies them separately.
+puppet-backup does not include these, so a recovery backup copies them separately (custom and migration backups copy those of the app databases, see peadm::app_db_secret_services).
 
 #### `peadm::secret_key_services()`
 
-puppet-backup does not include these, so a recovery backup copies them separately.
+puppet-backup does not include these, so a recovery backup copies them separately (custom and migration backups copy those of the app databases, see peadm::app_db_secret_services).
 
 Returns: `Array[String]`
 
@@ -1224,14 +1325,20 @@ Alias of
 
 ```puppet
 Struct[{
-    'activity'     => Optional[Boolean],
-    'ca'           => Optional[Boolean],
-    'classifier'   => Optional[Boolean],
-    'code'         => Optional[Boolean],
-    'config'       => Optional[Boolean],
-    'orchestrator' => Optional[Boolean],
-    'puppetdb'     => Optional[Boolean],
-    'rbac'         => Optional[Boolean],
+    'activity'        => Optional[Boolean],
+    'ca'              => Optional[Boolean],
+    'classifier'      => Optional[Boolean],
+    'code'            => Optional[Boolean],
+    'code-manager'    => Optional[Boolean],
+    'config'          => Optional[Boolean],
+    'hac'             => Optional[Boolean],
+    'infra-assistant' => Optional[Boolean],
+    'inventory'       => Optional[Boolean],
+    'orchestrator'    => Optional[Boolean],
+    'patching'        => Optional[Boolean],
+    'puppetdb'        => Optional[Boolean],
+    'rbac'            => Optional[Boolean],
+    'workflow'        => Optional[Boolean],
 }]
 ```
 
@@ -2199,7 +2306,7 @@ This should be the primary puppetserver for the puppet cluster
 
 Data type: `Enum['recovery', 'custom', 'migration']`
 
-Currently, the recovery and custom backup types are supported
+The `recovery`, `custom` and `migration` backup types are supported
 
 Default value: `'recovery'`
 
@@ -2207,7 +2314,8 @@ Default value: `'recovery'`
 
 Data type: `Peadm::Recovery_opts`
 
-A hash of custom backup options, see the peadm::recovery_opts_default() function for the default values
+A hash of custom backup options. With `backup_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
+(everything on); `recovery` and `migration` ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default()
 
 Default value: `{}`
 
@@ -2947,7 +3055,8 @@ Default value: `'recovery'`
 
 Data type: `Peadm::Recovery_opts`
 
-A hash of custom backup options, see the peadm::recovery_opts_default() function for the default values
+A hash of custom restore options. With `restore_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
+(everything on); `recovery` and `migration` ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default(), and `recovery-db` restores only puppetdb
 
 Default value: `{}`
 

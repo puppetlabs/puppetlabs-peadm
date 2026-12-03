@@ -2,7 +2,8 @@
 #
 # @param targets This should be the primary puppetserver for the puppet cluster
 # @param restore_type Choose from `recovery`, `recovery-db`, `custom` and `migration`
-# @param restore A hash of custom backup options, see the peadm::recovery_opts_default() function for the default values
+# @param restore A hash of custom restore options. With `restore_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
+#   (everything on); `recovery` and `migration` ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default(), and `recovery-db` restores only puppetdb
 # @param input_file The file containing the backup to restore from
 # @param console_password
 #   The console admin password of the primary the backup was taken from.
@@ -53,7 +54,9 @@ plan peadm::restore (
   # try to load the cluster configuration by running peadm::get_peadm_config, but allow for errors to happen
   $_cluster = run_task('peadm::get_peadm_config', $targets, { '_catch_errors' => true }).first.value
 
-  if $_cluster == undef or getvar('_cluster.params') == undef {
+  $cluster_from_backup = ($_cluster == undef or getvar('_cluster.params') == undef)
+
+  if $cluster_from_backup {
     # failed to get cluster config, load from backup
     out::message('Failed to get cluster configuration, loading from backup...')
     $result = download_file("${recovery_directory}/peadm/peadm_config.json", 'peadm_config.json', $targets).first.value
@@ -88,6 +91,23 @@ plan peadm::restore (
   $primary_target   = peadm::get_targets(getvar('cluster.params.primary_host'), 1)
   $replica_target   = peadm::get_targets(getvar('cluster.params.replica_host'), 1)
   $compiler_targets = peadm::get_targets(getvar('cluster.params.compiler_hosts'))
+
+  # The PE version of the target, which decides which app databases it has. The
+  # cluster configuration read from the target has it. A cluster configuration
+  # loaded from the backup describes the source cluster, so its version is not
+  # used: read the target's own version instead (the file peadm::get_peadm_config
+  # reads). Only the restore types that handle app databases need it.
+  if $cluster_from_backup and $restore_type in ['migration', 'custom'] {
+    $target_pe_build = run_command('cat /opt/puppetlabs/server/pe_build 2>/dev/null || true', $primary_target).first['stdout'].strip
+    $target_pe_version = $target_pe_build ? {
+      ''      => undef,
+      default => $target_pe_build,
+    }
+  } elsif $cluster_from_backup {
+    $target_pe_version = undef
+  } else {
+    $target_pe_version = getvar('cluster.pe_version')
+  }
 
   # Determine the array of targets to which the PuppetDB PostgreSQL database
   # should be restored to. This could be as simple as just the primary server,
@@ -130,12 +150,62 @@ plan peadm::restore (
     $ca_restore_check = 'skip'
   }
 
-  $restore_databases = {
-    'orchestrator' => [$primary_target],
-    'activity'     => [$primary_target],
-    'rbac'         => [$primary_target],
-    'puppetdb'     => $puppetdb_postgresql_targets,
-  }.filter |$key,$_| {
+  # The app databases (hac, patching, ...) that exist for the PE version of the
+  # target and are selected in recovery_opts (names from peadm::app_db_opts).
+  # When the target's PE version is unknown there are none. That is warned about
+  # when app databases were asked for: peadm::app_db_opts('9999.0.0') lists every
+  # app database option, as the newest version has all of them.
+  $selected_app_dbs = peadm::app_db_opts($target_pe_version).filter |$key| {
+    $recovery_opts[$key] == true
+  }
+
+  # Only restore an app database whose dump is in the backup (backups made
+  # before PE-47071 have none) and which exists on the target. Both are checked
+  # here, before any service is stopped, because the restore loop below drops
+  # schemas and fails on a missing database. The probe and the listing are skipped
+  # when none are selected: the probe would have no command to run, and the
+  # listing would go unused.
+  if $selected_app_dbs.empty {
+    $app_dbs_to_restore = []
+    $app_dbs_requested = peadm::app_db_opts('9999.0.0').any |$key| { $recovery_opts[$key] == true }
+    if $app_dbs_requested and !peadm::pe_version_known($target_pe_version) {
+      out::message('Warning: the PE version of the target could not be determined (/opt/puppetlabs/server/pe_build is missing, empty or not a version), so the app databases are not restored separately')
+    }
+  } else {
+# lint:ignore:strict_indent
+    $app_db_probe = $selected_app_dbs.map |$key| {
+      "(test -d ${shellquote($recovery_directory)}/${key}/pe-${key}.dump.d && echo ${key}) || true"
+    }.join('; ')
+    # tokens that are not a selected key (such as an empty one) are dropped
+    $app_dbs_in_backup = run_command($app_db_probe, $primary_target).first['stdout'].split(/\s+/).filter |$key| {
+      $key in $selected_app_dbs
+    }
+    $app_dbs_not_in_backup = $selected_app_dbs - $app_dbs_in_backup
+    unless $app_dbs_not_in_backup.empty {
+      out::message("Warning: not restoring the app databases ${app_dbs_not_in_backup.join(', ')}: their dumps are not in the backup")
+    }
+
+    $target_databases_listing = run_command(@("CMD"/L), $primary_target).first['stdout']
+      su - pe-postgres -s /bin/bash -c "/opt/puppetlabs/server/bin/psql -lqt"
+      | CMD
+# lint:endignore
+    # one line per database: "name | owner | encoding | ..."
+    $target_databases = $target_databases_listing.split(/\n/).map |$line| {
+      regsubst($line, /\|.*$/, '').strip
+    }
+    $app_dbs_not_on_target = $app_dbs_in_backup.filter |$key| { !("pe-${key}" in $target_databases) }
+    unless $app_dbs_not_on_target.empty {
+      out::message("Warning: not restoring the app databases ${app_dbs_not_on_target.join(', ')}: they do not exist on the target")
+    }
+    $app_dbs_to_restore = $app_dbs_in_backup - $app_dbs_not_on_target
+  }
+
+  $restore_databases = ({
+      'orchestrator' => [$primary_target],
+      'activity'     => [$primary_target],
+      'rbac'         => [$primary_target],
+      'puppetdb'     => $puppetdb_postgresql_targets,
+  } + Hash($app_dbs_to_restore.map |$key| { [$key, [$primary_target]] })).filter |$key,$_| {
     $recovery_opts[$key] == true
   }
 
@@ -386,6 +456,24 @@ plan peadm::restore (
       "if [ -d ${shellquote($src)} ] && [ -d ${dest} ]; then ${copy}; fi"
     }
     run_command($restore_secrets.join(' && '), $primary_target)
+  }
+
+  # Put back the secret keys that go with the restored app databases, as for a
+  # recovery restore: without them the restored data can't be decrypted. Ownership
+  # is taken from the existing secrets directory, as in the recovery case above.
+  $app_db_secrets = peadm::app_db_secret_services().filter |$key,$_| { $key in $app_dbs_to_restore }
+  unless $app_db_secrets.empty {
+    out::message('# Restoring service secret keys of the app databases')
+    $restore_app_secrets = $app_db_secrets.map |$key,$svc| {
+      $src = "${recovery_directory}/${key}/secrets"
+      $dest = "/etc/puppetlabs/${svc}/conf.d/secrets"
+      $copy = "cp -r --preserve=mode,timestamps ${shellquote($src)}/. ${dest}/ && chown -R --reference=${dest} ${dest}"
+      "if [ -d ${shellquote($src)} ] && [ -d ${dest} ]; then ${copy}; else echo ${key}; fi"
+    }
+    $app_secrets_missing = run_command($restore_app_secrets.join(' && '), $primary_target).first['stdout'].split(/\s+/).filter |$key| { $key in $app_db_secrets }
+    unless $app_secrets_missing.empty {
+      out::message("Warning: the service secret keys of the app databases ${app_secrets_missing.join(', ')} were not restored (missing from the backup or from the target), so their restored data may not be readable")
+    }
   }
 
   #$database_to_restore.each |Integer $index, Boolean $value | {

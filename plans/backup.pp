@@ -1,8 +1,9 @@
 # @summary Backup puppet primary configuration
 #
 # @param targets This should be the primary puppetserver for the puppet cluster
-# @param backup_type Currently, the recovery and custom backup types are supported
-# @param backup A hash of custom backup options, see the peadm::recovery_opts_default() function for the default values
+# @param backup_type The `recovery`, `custom` and `migration` backup types are supported
+# @param backup A hash of custom backup options. With `backup_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
+#   (everything on); `recovery` and `migration` ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default()
 # @param output_directory The directory to place the backup in
 # @example 
 #   bolt plan run peadm::backup -t primary1.example.com
@@ -69,12 +70,47 @@ plan peadm::backup (
   }
   $ca_database_backed = ($ca_backend == 'database')
 
-  $backup_databases = {
-    'orchestrator' => $primary_target,
-    'activity'     => $primary_target,
-    'rbac'         => $primary_target,
-    'puppetdb'     => $puppetdb_postgresql_target,
-  }.filter |$key,$_| {
+  # The app databases (hac, patching, ...) that exist for this PE version come
+  # from peadm::app_db_opts (the option key is the database name without `pe-`).
+  # They live with the primary, like the orchestrator database. Only those
+  # selected and present on the primary are dumped: a failing pg_dump would abort
+  # the whole backup. When the PE version is unknown there are none. That is
+  # warned about when app databases were asked for: peadm::app_db_opts('9999.0.0')
+  # lists every app database option, as the newest version has all of them.
+  # (PE-47071)
+  $app_db_keys = peadm::app_db_opts(getvar('cluster.pe_version')).filter |$key| {
+    $recovery_opts[$key] == true
+  }
+
+  if $app_db_keys.empty {
+    $app_databases = {}
+    $app_dbs_requested = peadm::app_db_opts('9999.0.0').any |$key| { $recovery_opts[$key] == true }
+    if $app_dbs_requested and !peadm::pe_version_known(getvar('cluster.pe_version')) {
+      out::message('Warning: the PE version is not known, so the app databases are not dumped separately')
+    }
+  } else {
+# lint:ignore:strict_indent
+    $databases_listing = run_command(@("CMD"/L), $targets).first['stdout']
+      su - pe-postgres -s /bin/bash -c "/opt/puppetlabs/server/bin/psql -lqt"
+      | CMD
+# lint:endignore
+    # one line per database: "name | owner | encoding | ..."
+    $existing_databases = $databases_listing.split(/\n/).map |$line| {
+      regsubst($line, /\|.*$/, '').strip
+    }
+    $app_db_missing = $app_db_keys.filter |$key| { !("pe-${key}" in $existing_databases) }
+    unless $app_db_missing.empty {
+      out::message("Warning: not backing up the app databases ${app_db_missing.join(', ')}: they do not exist on the primary")
+    }
+    $app_databases = Hash(($app_db_keys - $app_db_missing).map |$key| { [$key, $primary_target] })
+  }
+
+  $backup_databases = ({
+      'orchestrator' => $primary_target,
+      'activity'     => $primary_target,
+      'rbac'         => $primary_target,
+      'puppetdb'     => $puppetdb_postgresql_target,
+  } + $app_databases).filter |$key,$_| {
     $recovery_opts[$key] == true
   } + ($ca_database_backed ? {
     true    => { 'ca' => $primary_target },
@@ -214,6 +250,22 @@ plan peadm::backup (
       | CMD
   }
 # lint:endignore
+  # The secret keys of the services whose app databases are dumped go with their
+  # dumps: they encrypt data in those databases and puppet-backup does not save
+  # them (a recovery backup copies them separately, above).
+  $app_db_secrets = peadm::app_db_secret_services().filter |$key,$_| { $key in $app_databases }
+  unless $app_db_secrets.empty {
+    out::message('# Backing up service secret keys of the app databases')
+    $app_secrets_copy = $app_db_secrets.map |$key,$svc| {
+      $src = "/etc/puppetlabs/${svc}/conf.d/secrets"
+      "if [ -d ${src} ]; then cp -rp ${src} ${shellquote("${backup_directory}/${key}/secrets")}; else echo ${key}; fi"
+    }
+    $app_secrets_missing = run_command($app_secrets_copy.join(' && '), $targets).first['stdout'].split(/\s+/).filter |$key| { $key in $app_db_secrets }
+    unless $app_secrets_missing.empty {
+      out::message("Warning: the service secret keys of the app databases ${app_secrets_missing.join(', ')} were not found on the primary, so they are not in the backup")
+    }
+  }
+
   $backup_databases.each |$name,$database_target| {
     out::message("# Backing up database pe-${shellquote($name)}")
     run_command(@("CMD"/L), $targets)
