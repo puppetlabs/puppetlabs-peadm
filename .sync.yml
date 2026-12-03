@@ -17,12 +17,27 @@ Gemfile:
     :development:
       - gem: github_changelog_generator
         version: 1.16.4  # Pinned to latest bug fix version
+      # On Ruby 4 no r10k 4.x can resolve (puppet_forge 4+ needs
+      # faraday-follow_redirects, which requires Ruby < 4), so the bundle stays on
+      # r10k 3.16.2 and Faraday 1.x. Keep the old pins there: without them Bundler
+      # picks faraday 1.9.0 and faraday-patron 2.0.2, which needs the patron native
+      # gem and libcurl headers. Drop these once r10k 4.x resolves on Ruby 4.
       - gem: octokit
-        version: 4.21.0  # Locked due to https://github.com/octokit/octokit.rb/issues/1391
-      # The Faraday requirements in orchestrator_client 0.7.1 causes Bundler to
-      # resolve the dependency in unexpected ways and causes issues in CI
+        version: 4.21.0
+        condition: Gem::Version.new(RUBY_VERSION.dup) >= Gem::Version.new('4.0.0')
       - gem: orchestrator_client
         version: < 0.7.1
+        condition: Gem::Version.new(RUBY_VERSION.dup) >= Gem::Version.new('4.0.0')
+      # The openssl 4.x gem freezes OpenSSL::SSL::SSLContext::DEFAULT_PARAMS, which
+      # the Puppet 8 monkey patch (puppet's lib/puppet/util/monkey_patches.rb) modifies, so
+      # puppet 8.10 raises FrozenError on load. r10k 4.x pulls openssl in with no
+      # upper bound. Puppet 9 no longer patches it (PUP-12114), and Ruby 4 ships
+      # openssl 4 as a default gem, so the cap only applies to Ruby < 4. Added in
+      # PE-49133; remove it once the Puppet 8 versions in use handle the frozen
+      # defaults.
+      - gem: openssl
+        version: < 4
+        condition: Gem::Version.new(RUBY_VERSION.dup) < Gem::Version.new('4.0.0')
       - gem: simplecov-cobertura
         version: ~> 3.2
 Rakefile:
