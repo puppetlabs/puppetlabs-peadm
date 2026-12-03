@@ -189,7 +189,8 @@ plan peadm::migrate (
   # so if it stops the plan, nothing has been backed up or installed. Messages
   # never print the remote URL, known hosts or git provider (an r10k remote URL
   # can hold a credential); only a failed key copy, or a failed delete of its
-  # local copy, names the key's path.
+  # local copy, names the key's path here. (With replica_host, add_replica's
+  # copy to the replica names it too, even when it works.)
   $old_primary_target = get_targets($old_primary_host)[0]
   # For messages: the hosts may be given as one-element lists, which would
   # print with brackets.
@@ -201,14 +202,16 @@ plan peadm::migrate (
     # A file under /, with no '..' segment. The key may live anywhere, so the path
     # is not confined to a directory: the plan downloads this file as root from
     # the old primary, and uploads and chmods it as root at the same path on the
-    # new primary, replacing what is there.
-    'r10k_private_key'  => Pattern[/\A(?!.*\/\.\.(?:\/|\z))\/[^\0\n]*[^\/\0\n]\z/],
+    # new primary, replacing what is there. No control character, Unicode format
+    # character or line or paragraph separator either, which would change how
+    # the messages that name it look (as peadm::util::copy_deploy_key checks it).
+    'r10k_private_key'  => Pattern[/\A(?!.*\/\.\.(?:\/|\z))\/[^[:cntrl:]\p{Cf}\p{Zl}\p{Zp}]*[^\/[:cntrl:]\p{Cf}\p{Zl}\p{Zp}]\z/],
     'r10k_known_hosts'  => Array[Hash],
     'r10k_git_provider' => Enum['rugged', 'shellgit'],
   }
   $code_manager_expected = {
     'r10k_remote'       => 'a non-empty string',
-    'r10k_private_key'  => "an absolute file path with no '..'",
+    'r10k_private_key'  => "an absolute file path with no '..' segment or control character",
     'r10k_known_hosts'  => 'an array of hashes, each with a name, type and key, all non-empty text',
     'r10k_git_provider' => "'rugged' or 'shellgit'",
   }
@@ -291,17 +294,30 @@ plan peadm::migrate (
   # new primary works.
   $deploy_key = $code_manager_settings['r10k_private_key']
   if $deploy_key {
+    # The local copy keeps the key's own mode (at least 0600), so a key with
+    # group or other read bits is private only because the directory is.
+    $key_private_error = peadm::private_download_dir('code-manager-key')
+    if $key_private_error {
+      fail_plan(@("MSG"/L), 'peadm/deploy-key-copy-failed')
+        Could not copy the Code Manager deploy key ${deploy_key} from ${old_primary_name} to ${new_primary_name}: \
+        could not make the Bolt project's downloads/code-manager-key directory private (${key_private_error}). \
+        Nothing has been backed up or installed yet: fix that directory on this machine, then run peadm::migrate again.
+        |- MSG
+    }
     $key_download = download_file($deploy_key, 'code-manager-key', $old_primary_target, '_catch_errors' => true).first
     if $key_download.ok {
       # As peadm::install does. PE then gives the key to pe-puppet and, for
       # /etc/puppetlabs/puppetserver/ssh, sets the directory's owner and mode.
-      $key_dir = run_command("mkdir -p ${shellquote(dirname($deploy_key))}", $new_primary_host, '_catch_errors' => true).first
+      # stdlib::shell_escape, not shellquote: for a path that has a ' and a !
+      # shellquote writes "...\!..." in double quotes, which a shell reads as
+      # another path.
+      $key_dir = run_command("mkdir -p ${stdlib::shell_escape(dirname($deploy_key))}", $new_primary_host, '_catch_errors' => true).first
       $key_upload = $key_dir.ok ? {
         true    => upload_file($key_download['path'], $deploy_key, $new_primary_host, '_catch_errors' => true).first,
         default => $key_dir,
       }
       $key_copy = $key_upload.ok ? {
-        true    => run_command("chmod 0600 ${shellquote($deploy_key)}", $new_primary_host, '_catch_errors' => true).first,
+        true    => run_command("chmod 0600 ${stdlib::shell_escape($deploy_key)}", $new_primary_host, '_catch_errors' => true).first,
         default => $key_upload,
       }
       # See peadm::delete_local_file for why this is not file::delete.
@@ -320,11 +336,19 @@ plan peadm::migrate (
       }
     } else {
       # A failed command's error message only gives the exit code; its output
-      # says why.
-      $key_copy_output = $key_copy['merged_output'] ? {
-        String[1] => ": ${key_copy['merged_output'].strip}",
-        default   => '',
+      # says why. Stripping text that is not valid UTF-8 raises, so sanitize
+      # it first. Bolt's message for a failed file transfer comes from net-scp
+      # as binary text that quotes the path, which Puppet can't join with a
+      # UTF-8 path that has a non-ASCII character, so sanitize that too.
+      $key_copy_text = $key_copy['merged_output'] ? {
+        String  => peadm::sanitize_log_text($key_copy['merged_output'], 1000).strip,
+        default => '',
       }
+      $key_copy_output = empty($key_copy_text) ? {
+        true    => '',
+        default => ": ${key_copy_text}",
+      }
+      $key_copy_error = peadm::sanitize_log_text($key_copy.error.message, 1000)
       $key_local_note = $key_local_error ? {
         String  => " The copy ${key_download['path']} on this machine could not be deleted either (${key_local_error}): delete it yourself.",
         default => '',
@@ -332,7 +356,7 @@ plan peadm::migrate (
       fail_plan(@("MSG"/L), 'peadm/deploy-key-copy-failed')
         Could not copy the Code Manager deploy key ${deploy_key} from ${old_primary_name} to ${new_primary_name}. \
         Nothing has been backed up or installed yet, but the key or its directory may already be on ${new_primary_name}: \
-        fix the cause, then run peadm::migrate again. Error: ${key_copy.error.message}${key_copy_output}${key_local_note}
+        fix the cause, then run peadm::migrate again. Error: ${key_copy_error}${key_copy_output}${key_local_note}
         |- MSG
     }
   }
@@ -571,10 +595,15 @@ plan peadm::migrate (
       $remote_cleanup_failure = []
     } else {
       # A failed command's error message only gives the exit code; its output
-      # says why.
-      $remote_cleanup_output = $remote_cleanup['merged_output'] ? {
-        String[1] => ": ${remote_cleanup['merged_output'].strip}",
-        default   => '',
+      # says why. Stripping text that is not valid UTF-8 raises, so sanitize
+      # it first.
+      $remote_cleanup_text = $remote_cleanup['merged_output'] ? {
+        String  => peadm::sanitize_log_text($remote_cleanup['merged_output'], 1000).strip,
+        default => '',
+      }
+      $remote_cleanup_output = empty($remote_cleanup_text) ? {
+        true    => '',
+        default => ": ${remote_cleanup_text}",
       }
       $remote_cleanup_failure = [
         "${new_primary_name}:${remote_backup_path} and ${remote_backup_directory} (${remote_cleanup.error.message}${remote_cleanup_output})",
