@@ -481,7 +481,7 @@ plan peadm::migrate (
     out::message('Purging nodes from old configuration individually')
     $nodes_to_purge.each |$node| {
       out::message("Purging node: ${node}")
-      run_command("/opt/puppetlabs/bin/puppet node purge ${node}", $new_primary_host)
+      run_command("/opt/puppetlabs/bin/puppet node purge ${stdlib::shell_escape($node)}", $new_primary_host)
     }
 
     # The new primary builds its file-sync client list from PuppetDB when it
