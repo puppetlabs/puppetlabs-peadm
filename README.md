@@ -1,6 +1,6 @@
 # Puppet Enterprise Administration Module (PEADM)
 
-> **PEADM release announcements:** Notices that release preparation has started, and that normal development can resume, are posted in the repository's [Discussions tab](https://github.com/puppetlabs/puppetlabs-peadm/discussions). Check there before merging changes.
+> **PEADM release announcements:** Notices that release preparation has started, and that normal development can resume, are posted in the repository's [Discussions tab](https://github.com/puppetlabs/puppetlabs-peadm/discussions). While a release is in progress, please do not push new commits, create or update pull requests, or merge changes until the release completion announcement is posted.
 
 The Puppet Enterprise Administration Module (PEADM) contains a set of Bolt plans designed for deploying and managing Puppet Enterprise (PE) infrastructure. These plans automate key PE lifecycle activities to accelerate deployment and reduce the risk of human error.
 
