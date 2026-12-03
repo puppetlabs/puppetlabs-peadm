@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'shellwords'
 require 'tmpdir'
 
 # migrate.pp is a top-level orchestrator: it decides *which* of
@@ -564,7 +565,7 @@ describe 'peadm::migrate' do
       let(:warning_middle) { '). Until a Puppet run there succeeds' }
 
       def purge_command(node)
-        "/opt/puppetlabs/bin/puppet node purge #{node}"
+        "/opt/puppetlabs/bin/puppet node purge #{Shellwords.escape(node)}"
       end
 
       # puppet_runonce's result as Bolt builds it from the task's stdout: a
@@ -628,6 +629,18 @@ describe 'peadm::migrate' do
         expect(run_plan('peadm::migrate', params)).to be_ok
         expect(events).to eq(purged_nodes.map { |node| "purge #{node}" } +
                              ['puppet_runonce catch_errors=true noop=nil', 'wait_until_service_ready all:8140', 'add_database', 'add_replica'])
+      end
+
+      context 'when a node name has shell metacharacters' do
+        let(:old_pe_conf_params) { super().merge('legacy_compilers' => ['legacy1; touch /tmp/pwned']) }
+
+        it 'quotes it in the purge command' do
+          stub_full_flow_without_commands!
+          expect_command("/opt/puppetlabs/bin/puppet node purge #{old_primary_host}")
+          expect_command('/opt/puppetlabs/bin/puppet node purge legacy1\;\ touch\ /tmp/pwned')
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
       end
 
       # The steps after the run ran in this same state, with no Puppet run after
