@@ -431,9 +431,11 @@ plan peadm::restore (
   # only when they start. A service left running while its keys are replaced below
   # would keep using a key that is no longer on disk: it would encrypt new data
   # with that key and, after a custom or migration restore of its database, could
-  # not read the restored data. Stop the installed ones for every restore type;
-  # `puppet-infrastructure configure --no-recover` below starts them again (if
-  # enabled), so they load whatever keys are on disk by then.
+  # not read the restored data. Stop the installed ones for every restore type.
+  # They are started again, if enabled, so they load whatever keys are on disk by
+  # then: by `puppet-infrastructure configure --no-recover` below when the node's
+  # local configuration (conf.d/nodes/<certname>.conf) already enables them, and
+  # otherwise (for example on a new primary in a migration) by the final Puppet run.
   # A unit that fails to stop fails the plan before any key is replaced.
   out::message('# Stopping the infra-assistant, patching and workflow services')
   $stop_app_db_services = peadm::app_db_secret_services().values.map |$svc| {
@@ -664,14 +666,14 @@ plan peadm::restore (
   # The services stopped earlier (pe-console-services, pe-nginx, pxp-agent,
   # pe-puppetserver, pe-orchestration-services, puppet, pe-puppetdb) only
   # come back up because they're Puppet-managed resources in the catalog
-  # applied by the puppet_runonce above. (The infra-assistant, patching and
-  # workflow services stopped with them are started again, if enabled, by the
-  # `puppet-infrastructure configure` run above.) That task returning doesn't mean
+  # applied by the puppet_runonce above. That task returning doesn't mean
   # those services have finished initializing (puppetserver's JVM startup,
   # puppetdb startup, etc. all take real time beyond "systemd reports
   # started"). Without this wait, a caller that proceeds immediately (e.g.
   # peadm::migrate's add_replica/provision_replica call) can hit every PE
-  # service reporting "not running".
+  # service reporting "not running". (The infra-assistant, patching and
+  # workflow services stopped with them are started again, if enabled, by the
+  # `puppet-infrastructure configure` run above or by that puppet_runonce.)
   peadm::wait_until_service_ready('all', $primary_target)
 
   # The certs-scope restore re-issues this primary's certificate through the
