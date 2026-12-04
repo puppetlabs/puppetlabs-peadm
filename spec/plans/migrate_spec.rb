@@ -12,6 +12,9 @@ require 'tmpdir'
 describe 'peadm::migrate' do
   include BoltSpec::Plans
 
+  # What peadm::get_code_manager_config says about the catalog it read.
+  CACHED_CATALOG = "/opt/puppetlabs/puppet/cache/client_data/catalog/old_primary.json, cached 2026-12-04T05:30:00Z, compiled in the environment 'production'"
+
   let(:old_primary_host) { 'old_primary' }
   let(:pe_version) { '2019.8.12' }
   # $cluster: populated from the FIRST run_task('peadm::get_peadm_config', ...)
@@ -79,14 +82,26 @@ describe 'peadm::migrate' do
   # primary had no Code Manager remote. _sensitive is wrapped in Sensitive as
   # real Bolt does when it parses task output (BoltSpec's stub would otherwise
   # hand the plan a plain Hash).
-  def stub_code_manager_config!(settings = {}, not_carried = [], warnings = nil)
+  # catalog: what the task read from the old primary's catalog (see
+  # stub_code_manager_catalog!); nothing by default.
+  def stub_code_manager_config!(settings = {}, not_carried = [], warnings = nil, catalog = {})
+    catalog = { 'catalog_settings' => {}, 'key_files' => {}, 'secrets' => [] }.merge(catalog)
     output = {
-      '_sensitive' => Puppet::Pops::Types::PSensitiveType::Sensitive.new({ 'settings' => settings }),
+      '_sensitive' => Puppet::Pops::Types::PSensitiveType::Sensitive.new({ 'settings' => settings }.merge(catalog.slice('catalog_settings', 'key_files'))),
       'not_carried' => not_carried,
+      'secrets' => catalog['secrets'],
+      'catalog' => CACHED_CATALOG,
     }
     # Only when the task has something to say about which node group it read.
     output['warnings'] = warnings unless warnings.nil?
     allow_task('peadm::get_code_manager_config').with_targets([old_primary_host]).always_return(output)
+  end
+
+  # With what the task also read from the old primary's catalog (PE-49231
+  # multi-repo): the settings it carries, the key files they name, and the
+  # names of settings that hold a secret.
+  def stub_code_manager_catalog!(settings = {}, not_carried = [], catalog_settings:, key_files: {}, secrets: [])
+    stub_code_manager_config!(settings, not_carried, nil, 'catalog_settings' => catalog_settings, 'key_files' => key_files, 'secrets' => secrets)
   end
 
   # Stub the old primary's license file(s). A nil content mirrors the
@@ -1079,7 +1094,7 @@ describe 'peadm::migrate' do
       expect(result).not_to be_ok
       expect(result.value.kind).to eq('peadm/deploy-key-copy-failed')
       expect(result.value.msg).to eq(
-        "Could not copy the Code Manager deploy key #{key_path} from #{old_primary_host} to #{new_primary_host}. " \
+        "Could not copy the Code Manager file #{key_path} from #{old_primary_host} to #{new_primary_host}. " \
         "Nothing has been backed up or installed yet, but the key or its directory may already be on #{new_primary_host}: " \
         'fix the cause, then run peadm::migrate again. Error: No such file or directory',
       )
@@ -1190,7 +1205,7 @@ describe 'peadm::migrate' do
         result = run_plan('peadm::migrate', base_params)
 
         expect(result.value.kind).to eq('peadm/deploy-key-copy-failed')
-        expect(result.value.msg).to include("Could not copy the Code Manager deploy key #{path}", 'Read-only file system')
+        expect(result.value.msg).to include("Could not copy the Code Manager file #{path}", 'Read-only file system')
       end
     end
 
@@ -1247,7 +1262,7 @@ describe 'peadm::migrate' do
         expect(result).not_to be_ok
         expect(result.value.kind).to eq('peadm/deploy-key-copy-failed')
         expect(result.value.msg).to eq(
-          "The Code Manager deploy key #{key_path} was copied from #{old_primary_host} to #{new_primary_host}, but its copy " \
+          "The Code Manager file #{key_path} was copied from #{old_primary_host} to #{new_primary_host}, but its copy " \
           "#{local_key} on this machine could not be deleted: Permission denied - #{local_key}. Nothing has been backed up or " \
           'installed yet: delete the copy yourself, then run peadm::migrate again.',
         )
@@ -1375,7 +1390,7 @@ describe 'peadm::migrate' do
       expect_install_pe_conf_data("#{prefix}r10k_remote" => remote)
       not_carried.each do |setting|
         expect_out_message.with_params(
-          "Warning: #{setting} is set on the old primary's PE Master node group but is not carried across. " \
+          "Warning: #{setting} is set on the old primary but is not carried across. " \
           'Set it on the new primary after the migration.',
         )
       end
@@ -1462,7 +1477,7 @@ describe 'peadm::migrate' do
       expect(result.value.kind).to eq('peadm/code-manager-settings-unreadable')
       expect(result.value.details).to include('task_error_kind' => 'peadm/classifier-request-failed')
       expect(result.value.msg).to eq(
-        "Could not read the Code Manager settings of the PE Master node group on #{old_primary_host}. " \
+        "Could not read or check the Code Manager settings on #{old_primary_host}. " \
         'Nothing has been changed: fix the cause, then run peadm::migrate again. ' \
         'Error: Classifier returned HTTP 503',
       )
@@ -1477,8 +1492,345 @@ describe 'peadm::migrate' do
       result = run_plan('peadm::migrate', 'old_primary_host' => [old_primary_host], 'new_primary_host' => [new_primary_host])
 
       expect(result.value.msg).to start_with(
-        "Could not read the Code Manager settings of the PE Master node group on #{old_primary_host}. ",
+        "Could not read or check the Code Manager settings on #{old_primary_host}. ",
       )
+    end
+
+    # PE-49231 multi-repo: settings set outside the PE Master node group, such
+    # as node-specific Hiera in the control repo (PE-45758), are read from the
+    # old primary's last catalog.
+    describe "from the old primary's catalog" do
+      let(:cm) { 'puppet_enterprise::master::code_manager' }
+      let(:cmg) { 'puppet_enterprise::master::code_management' }
+      let(:sources) do
+        {
+          'control' => { 'remote' => 'git@git.example.com:control-repo.git', 'prefix' => false },
+          'keys' => { 'remote' => 'git@git.example.com:keys.git', 'prefix' => true },
+        }
+      end
+      let(:carried_message) do
+        "These Code Manager settings are carried from the old primary's last Puppet catalog (#{CACHED_CATALOG}), which has them wherever " \
+          "they are set, such as in Hiera data in the control repo, in pe.conf, or in the PE Master node group's configuration data: %s. " \
+          'The new primary gets them in its pe.conf, where Hiera data in the control repo and node group configuration data override them.'
+      end
+
+      it 'asks the task to read the catalog' do
+        stub_full_flow!
+        expect_task('peadm::get_code_manager_config').with_targets([old_primary_host]).with_params('catalog' => true, '_catch_errors' => true)
+                                                     .always_return('_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} },
+                                                                    'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG)
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      it 'installs the new primary with them and the PE Master group settings, without printing their values' do
+        stub_full_flow!
+        stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: { "#{cm}::sources" => sources, "#{cm}::deploy_pool_size" => 3 })
+        expect_out_message.with_params(message_containing('git.example.com')).not_be_called
+        expect_install_pe_conf_data(
+          "#{cm}::sources" => sources,
+          "#{cm}::deploy_pool_size" => 3,
+          "#{prefix}r10k_remote" => remote,
+        )
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      # pe.conf is the lowest Hiera layer: the catalog's value differs from it
+      # only when Hiera data overrides it.
+      it "takes r10k_known_hosts from the catalog over the old primary's pe.conf" do
+        stub_full_flow!
+        stub_pe_conf_read!({ "#{prefix}r10k_known_hosts" => [{ 'name' => 'old.example.com', 'type' => 'ssh-rsa', 'key' => 'OLD' }] }.to_json)
+        stub_code_manager_catalog!({}, catalog_settings: { "#{prefix}r10k_known_hosts" => known_hosts })
+        expect_install_pe_conf_data("#{prefix}r10k_known_hosts" => known_hosts)
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      it "stops before the backup when the catalog's r10k_known_hosts is malformed, naming where it came from" do
+        stub_full_flow!
+        stub_code_manager_catalog!({}, catalog_settings: { "#{prefix}r10k_known_hosts" => [{ 'name' => 'github.com', 'type' => 'ssh-ed25519' }] })
+        expect_nothing_changed
+
+        result = run_plan('peadm::migrate', base_params)
+
+        expect(result.value.kind).to eq('peadm/invalid-code-manager-settings')
+        expect(result.value.msg).to include("#{prefix}r10k_known_hosts in the old primary's catalog (expected an array of hashes")
+      end
+
+      it 'names the settings it carries from the catalog, before the backup and when the migration finishes' do
+        stub_full_flow!
+        stub_code_manager_catalog!({}, catalog_settings: {
+                                     "#{cm}::sources" => sources,
+                                     "#{cmg}::git_private_key" => key_path,
+                                     "#{prefix}r10k_known_hosts" => known_hosts,
+                                   })
+        names = "#{cm}::sources, #{cmg}::git_private_key, #{prefix}r10k_known_hosts"
+        expect_out_message.with_params(carried_message % names)
+        expect_out_message.with_params(
+          "Migration finished. These Code Manager settings were carried from the old primary's catalog, and are in the new primary's pe.conf: #{names}.",
+        )
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      it 'says nothing about the catalog when nothing is carried from it' do
+        stub_full_flow!
+        stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: {})
+        expect_install_pe_conf_data("#{prefix}r10k_remote" => remote)
+        expect_out_message.with_params(message_containing('catalog')).not_be_called
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      it 'copies every key file the settings name to the same path on the new primary, once each' do
+        stub_full_flow!
+        other_key = '/etc/puppetlabs/puppetserver/ssh/keys-repo.rsa'
+        stub_code_manager_catalog!(
+          { 'r10k_remote' => remote, 'r10k_private_key' => key_path },
+          catalog_settings: { "#{cmg}::git_repositories" => [{ 'remote' => 'r', 'private-key' => other_key }] },
+          key_files: { "#{cmg}::git_repositories" => [other_key, key_path] },
+        )
+
+        with_downloaded_key do |local_key|
+          with_downloaded_key(other_key) do |other_local_key|
+            expect_command('mkdir -p /etc/puppetlabs/puppetserver/ssh').with_targets([new_primary_host]).be_called_times(2)
+            expect_upload(local_key).with_destination(key_path).with_targets([new_primary_host]).be_called_times(1)
+            expect_upload(other_local_key).with_destination(other_key).with_targets([new_primary_host]).be_called_times(1)
+            expect_command("chmod 0600 #{key_path}").with_targets([new_primary_host]).be_called_times(1)
+            expect_command("chmod 0600 #{other_key}").with_targets([new_primary_host]).be_called_times(1)
+
+            expect(run_plan('peadm::migrate', base_params)).to be_ok
+            expect(File.exist?(local_key)).to be(false)
+            expect(File.exist?(other_local_key)).to be(false)
+          end
+        end
+      end
+
+      it 'stops before the backup, naming the keys already copied, when a later key cannot be copied' do
+        stub_full_flow!
+        other_key = '/srv/keys/b.rsa'
+        third_key = '/srv/keys/c.rsa'
+        stub_code_manager_catalog!({ 'r10k_private_key' => key_path }, catalog_settings: {},
+                                                                       key_files: { "#{cmg}::git_repositories" => [other_key, third_key] })
+        expect_nothing_changed
+        expect_download(third_key).not_be_called
+
+        with_downloaded_key do
+          with_downloaded_key(other_key) do |other_local_key|
+            expect_failing_command('mkdir -p /srv/keys', 'mkdir: cannot create directory: Read-only file system')
+
+            result = run_plan('peadm::migrate', base_params)
+
+            expect(result.value.kind).to eq('peadm/deploy-key-copy-failed')
+            expect(result.value.msg).to start_with("Could not copy the Code Manager file #{other_key} from")
+            expect(result.value.msg).to end_with("These Code Manager files were copied to #{new_primary_host} before it: #{key_path}.")
+            # Its local copy is deleted, as for a single key.
+            expect(File.exist?(other_local_key)).to be(false)
+          end
+        end
+      end
+
+      it 'stops before the backup, naming but not printing it, when a key file the catalog names is not an absolute path' do
+        stub_full_flow!
+        stub_code_manager_catalog!({}, catalog_settings: {},
+                                       key_files: { "#{cmg}::git_repositories" => ['/etc/puppetlabs/puppetserver/ssh/a.rsa', 'SECRET.rsa'] })
+        expect_download('SECRET.rsa').not_be_called
+        expect_nothing_changed
+
+        result = run_plan('peadm::migrate', base_params)
+
+        expect(result.value.kind).to eq('peadm/invalid-code-manager-settings')
+        expect(result.value.msg).to eq(
+          "These Code Manager settings on #{old_primary_host} have values of the wrong type: " \
+          "#{cmg}::git_repositories in the old primary's catalog (expected files named by absolute paths with no '..' segment " \
+          'or control character). ' \
+          "Nothing has been changed: fix them on #{old_primary_host}, then run peadm::migrate again. A setting from the catalog is fixed " \
+          "where it is set (Hiera data in the control repo, pe.conf, or the PE Master node group's configuration data), and then Puppet " \
+          "must run on #{old_primary_host} so that its cached catalog has the change.",
+        )
+      end
+
+      it 'stops before the backup, naming the setting, when a key path from the catalog is not text' do
+        stub_full_flow!
+        stub_code_manager_catalog!({}, catalog_settings: {}, key_files: { "#{cmg}::git_repositories" => [7] })
+        expect_nothing_changed
+
+        result = run_plan('peadm::migrate', base_params)
+
+        expect(result.value.kind).to eq('peadm/invalid-code-manager-settings')
+        expect(result.value.msg).to include("#{cmg}::git_repositories in the old primary's catalog")
+      end
+
+      # Only when git_private_key is set does PE give pe-puppet the files under
+      # /etc/puppetlabs/puppetserver/ssh and that key, and pe-puppet exists only
+      # once PE is installed.
+      it 'gives every key it copied to pe-puppet after the install' do
+        stub_full_flow!
+        other_key = "/srv/git keys/it's.rsa"
+        stub_code_manager_catalog!({ 'r10k_private_key' => key_path }, catalog_settings: {},
+                                                                       key_files: { "#{cmg}::git_repositories" => [other_key] })
+        installed = false
+        expect_plan('peadm::install').be_called_times(1).return do |**_kwargs|
+          installed = true
+          Bolt::PlanResult.new({}, 'success')
+        end
+        expect_command("chown -h pe-puppet:pe-puppet #{key_path} /srv/git\\ keys/it\\'s.rsa").with_targets([new_primary_host]).be_called_times(1)
+                                                                                             .return do |targets:, **_kwargs|
+          expect(installed).to be(true)
+          Bolt::ResultSet.new(targets.map { |t| Bolt::Result.for_command(t, { 'stdout' => '', 'stderr' => '', 'exit_code' => 0 }, 'command', 'chown', []) })
+        end
+
+        with_downloaded_key do
+          with_downloaded_key(other_key) do
+            expect(run_plan('peadm::migrate', base_params)).to be_ok
+          end
+        end
+      end
+
+      it 'warns, naming the keys, and carries on when it cannot give them to pe-puppet, and says so again at the end' do
+        stub_full_flow!
+        stub_code_manager_catalog!({ 'r10k_private_key' => key_path }, catalog_settings: {})
+        expect_failing_command("chown -h pe-puppet:pe-puppet #{key_path}", 'chown: invalid user')
+        warning = "could not give the Code Manager files on #{new_primary_host} to the pe-puppet user, which Code Manager runs as: " \
+                  "#{key_path}. Run 'chown pe-puppet:pe-puppet' on them yourself. Error: The command failed with exit code 1: chown: invalid user"
+        expect_out_message.with_params("Warning: #{warning}")
+        expect_out_message.with_params("Warning: migration finished, but it #{warning}")
+
+        with_downloaded_key do
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+      end
+
+      # Until PE-48752, add_replica copies none of them.
+      it 'says which files to copy to the replica, which add_replica does not copy, before it runs and when the migration finishes' do
+        stub_full_flow!
+        other_key = '/srv/keys/b.rsa'
+        stub_code_manager_catalog!({ 'r10k_private_key' => key_path }, catalog_settings: {}, key_files: { "#{cmg}::git_repositories" => [other_key] })
+        warning = 'add_replica does not copy the Code Manager files to new_replica. ' \
+                  "Copy these files from #{new_primary_host} to the same paths on new_replica, owned by pe-puppet with mode 0600, " \
+                  "before you promote it: #{key_path}, #{other_key}."
+        expect_out_message.with_params("Warning: #{warning}")
+        expect_out_message.with_params("Warning: migration finished, but #{warning}")
+
+        with_downloaded_key do
+          with_downloaded_key(other_key) do
+            expect(run_plan('peadm::migrate', base_params.merge('replica_host' => 'new_replica'))).to be_ok
+          end
+        end
+      end
+
+      it 'has said which files to copy to the replica when add_replica fails' do
+        stub_full_flow!
+        other_key = '/srv/keys/b.rsa'
+        stub_code_manager_catalog!({ 'r10k_private_key' => key_path }, catalog_settings: {}, key_files: { "#{cmg}::git_repositories" => [other_key] })
+        expect_plan('peadm::add_replica').error_with('msg' => 'provision failed', 'kind' => 'peadm/test')
+        expect_out_message.with_params(message_containing('add_replica does not copy')).be_called_times(1)
+
+        with_downloaded_key do
+          with_downloaded_key(other_key) do
+            expect(run_plan('peadm::migrate', base_params.merge('replica_host' => 'new_replica'))).not_to be_ok
+          end
+        end
+      end
+
+      it 'runs no chown when it copied no file' do
+        stub_full_flow!
+        stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: { "#{cm}::sources" => sources })
+        expect_command('chown -h pe-puppet:pe-puppet ').not_be_called
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      it 'says nothing about files to copy to a replica when it copied none' do
+        stub_full_flow!
+        stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: { "#{cm}::sources" => sources })
+        expect_out_message.with_params(message_containing('add_replica does not copy')).not_be_called
+
+        expect(run_plan('peadm::migrate', base_params.merge('replica_host' => 'new_replica'))).to be_ok
+      end
+
+      it "uses the PE Master group's r10k_known_hosts over the catalog's, and checks only that one" do
+        stub_full_flow!
+        stub_code_manager_catalog!({ 'r10k_known_hosts' => known_hosts },
+                                   catalog_settings: { "#{prefix}r10k_known_hosts" => [{ 'name' => 'github.com', 'type' => 'ssh-ed25519' }] })
+        expect_install_pe_conf_data("#{prefix}r10k_known_hosts" => known_hosts)
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      it 'warns about settings that hold a secret, now and when the migration finishes, with the ones not carried, once each' do
+        stub_full_flow!
+        secrets = ["#{cmg}::forge_authorization_token", "#{cm}::forge_settings"]
+        stub_code_manager_catalog!({ 'r10k_remote' => remote }, ["#{prefix}code_manager_certname", secrets.last], catalog_settings: {}, secrets: secrets)
+        secrets.each do |setting|
+          expect_out_message.with_params(
+            "Warning: #{setting} is set on the old primary but holds a secret, so it is not carried across. " \
+            'Set it on the new primary after the migration.',
+          )
+        end
+        expect_out_message.with_params(
+          'Warning: migration finished, but these Code Manager settings on the old primary were not carried across: ' \
+          "#{prefix}code_manager_certname, #{secrets.last}, #{secrets.first}. Set them on the new primary.",
+        )
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      [
+        ['no catalog_settings', { '_sensitive' => { 'settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG }],
+        ['no secrets', { '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'catalog' => CACHED_CATALOG }],
+        ['no catalog', { '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [] }],
+        ['a secret in catalog_settings', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => { 'puppet_enterprise::master::code_management::forge_authorization_token' => 'x' }, 'key_files' => {} },
+          'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG
+        }],
+        ['key files for a setting outside the list', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => { 'puppet_enterprise::profile::master::r10k_private_key' => ['/k.rsa'] } },
+          'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG
+        }],
+        ['an empty list of key files', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => { 'puppet_enterprise::master::code_management::git_private_key' => [] } },
+          'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG
+        }],
+        ['a setting the task never carries', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => { 'puppet_enterprise::puppet_master_host' => 'x' }, 'key_files' => {} },
+          'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG
+        }],
+        ['a profile::master setting other than r10k_known_hosts', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => { 'puppet_enterprise::profile::master::code_manager_auto_configure' => false }, 'key_files' => {} },
+          'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG
+        }],
+        ['a setting named like a Code Manager one but longer', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => { 'puppet_enterprise::master::code_manager::sources::x' => {} }, 'key_files' => {} },
+          'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG
+        }],
+        ['a hook that is never carried', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => { 'puppet_enterprise::master::code_management::r10k_postrun' => ['x'] }, 'key_files' => {} },
+          'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG
+        }],
+        ['no key_files', { '_sensitive' => { 'settings' => {}, 'catalog_settings' => {} }, 'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG }],
+        ['a setting outside the puppet_enterprise classes', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => { 'stdlib::x' => 1 }, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG
+        }],
+        ['key files that are not lists of paths', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => { 'puppet_enterprise::master::code_management::git_private_key' => '/k.rsa' } },
+          'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG
+        }],
+        ['secrets that are not setting names', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => ['']
+        }],
+      ].each do |what, output|
+        it "stops before the backup when the task returns #{what}" do
+          stub_full_flow!
+          allow_task('peadm::get_code_manager_config').with_targets([old_primary_host]).always_return(output)
+          expect_nothing_changed
+
+          result = run_plan('peadm::migrate', base_params)
+
+          expect(result.value.kind).to eq('peadm/code-manager-settings-unreadable')
+          expect(result.value.msg).to end_with('Error: peadm::get_code_manager_config returned output in an unexpected form')
+        end
+      end
     end
   end
 

@@ -60,6 +60,7 @@ before they get overwritten by a classification reassertion
 
 ### Data types
 
+* [`Peadm::Code_manager_setting`](#Peadm--Code_manager_setting): Code Manager settings that peadm::get_code_manager_config may carry from a catalog, by Hiera key
 * [`Peadm::ConvertSteps`](#Peadm--ConvertSteps): type for the different steps where the peadm::convert plan can be started
 * [`Peadm::Download_mode`](#Peadm--Download_mode): download the installer to the bolt node and upload to targets, or let the targets download it directly
 * [`Peadm::Known_hosts`](#Peadm--Known_hosts)
@@ -85,7 +86,7 @@ before they get overwritten by a classification reassertion
 * [`download`](#download): Download a file using curl
 * [`enable_replica`](#enable_replica): Execute the enable replica puppet command
 * [`filesize`](#filesize): Return the size of a file in bytes
-* [`get_code_manager_config`](#get_code_manager_config): Run on a PE primary to read the Code Manager settings of the PE Master node group, for peadm::migrate.
+* [`get_code_manager_config`](#get_code_manager_config): Run on a PE primary to read its Code Manager settings from the PE Master node group and, with catalog, from its last cached catalog.
 * [`get_group_rules`](#get_group_rules): Run on a PE primary node to return the rules currently applied to the PE Infrastructure Agent group
 * [`get_peadm_config`](#get_peadm_config): Run on a PE primary node to return the currently configured PEAdm parameters
 * [`get_psql_version`](#get_psql_version): Run on a PE PSQL node to return the major version of the PSQL server currently installed
@@ -1263,6 +1264,17 @@ the target to fetch the PE Infrastructure Agent group's rules from
 
 ## Data types
 
+### <a name="Peadm--Code_manager_setting"></a>`Peadm::Code_manager_setting`
+
+peadm::migrate passes the settings that the task carries from the old
+primary catalog to peadm::install as pe_conf_data, which overrides peadm own
+pe.conf keys, so no other key may come in this way. These are the task
+CATALOG_SETTINGS, with r10k_known_hosts under the profile name it is carried
+by (CARRIED_AS_PROFILE); spec/type_aliases/code_manager_setting_spec.rb checks
+that they match.
+
+Alias of `Enum['puppet_enterprise::master::code_management::forge_baseurl', 'puppet_enterprise::master::code_management::forge_proxy', 'puppet_enterprise::master::code_management::git_default_ref', 'puppet_enterprise::master::code_management::git_oauth_token', 'puppet_enterprise::master::code_management::git_private_key', 'puppet_enterprise::master::code_management::git_provider', 'puppet_enterprise::master::code_management::git_proxy', 'puppet_enterprise::master::code_management::git_repositories', 'puppet_enterprise::master::code_management::r10k_config_mode', 'puppet_enterprise::master::code_management::r10k_proxy', 'puppet_enterprise::master::code_management::r10k_remote', 'puppet_enterprise::master::code_manager::authenticate_webhook', 'puppet_enterprise::master::code_manager::deploy_pool_cleanup_interval', 'puppet_enterprise::master::code_manager::deploy_pool_size', 'puppet_enterprise::master::code_manager::download_pool_size', 'puppet_enterprise::master::code_manager::environmentdir', 'puppet_enterprise::master::code_manager::full_deploy', 'puppet_enterprise::master::code_manager::git_settings', 'puppet_enterprise::master::code_manager::invalid_branches', 'puppet_enterprise::master::code_manager::private_key', 'puppet_enterprise::master::code_manager::purge_allowlist', 'puppet_enterprise::master::code_manager::r10k_trace', 'puppet_enterprise::master::code_manager::sources', 'puppet_enterprise::master::code_manager::timeouts_deploy', 'puppet_enterprise::master::code_manager::timeouts_fetch', 'puppet_enterprise::master::code_manager::timeouts_hook', 'puppet_enterprise::master::code_manager::timeouts_shutdown', 'puppet_enterprise::master::code_manager::timeouts_sync', 'puppet_enterprise::master::code_manager::timeouts_wait', 'puppet_enterprise::profile::master::r10k_known_hosts']`
+
 ### <a name="Peadm--ConvertSteps"></a>`Peadm::ConvertSteps`
 
 type for the different steps where the peadm::convert plan can be started
@@ -1563,9 +1575,17 @@ Path to the file to return the size of
 
 ### <a name="get_code_manager_config"></a>`get_code_manager_config`
 
-Run on a PE primary to read the Code Manager settings of the PE Master node group, for peadm::migrate.
+Run on a PE primary to read its Code Manager settings from the PE Master node group and, with catalog, from its last cached catalog.
 
 **Supports noop?** false
+
+#### Parameters
+
+##### `catalog`
+
+Data type: `Optional[Boolean]`
+
+Also read the values that the two Code Manager classes had in the catalog this primary's agent last cached, wherever they were set; name those that hold a secret; and check the private key and OAuth token files they name, and the PE Master group's r10k_private_key. Fails if that catalog is missing, unreadable, not this primary's, has no puppet_enterprise::profile::master class, or is older than the PE Master group's configuration data, or if a file is not one to copy. peadm::migrate sets it.
 
 ### <a name="get_group_rules"></a>`get_group_rules`
 
@@ -2793,8 +2813,12 @@ Default value: `'1y'`
 ### <a name="peadm--migrate"></a>`peadm::migrate`
 
 Migrates a PE installation to new host(s). The old primary's Code Manager
-r10k settings (remote, deploy key, known hosts, git provider) are carried
-across to the new primary; see documentation/migration/migrating.md.
+settings are carried across to the new primary, with the SSH key and OAuth
+token files they name: the r10k settings of its PE Master node group
+(remote, deploy key, known hosts, git provider), and those its last catalog
+used wherever they are set, such as several control repos (sources) set in
+Hiera data in the control repo. Settings from the catalog that hold a secret
+are named, not carried. See documentation/migration/migrating.md.
 
 #### Parameters
 

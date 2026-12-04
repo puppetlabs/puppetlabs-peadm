@@ -4,7 +4,10 @@
 require 'json'
 require 'net/http'
 require 'openssl'
+require 'etc'
 require 'puppet'
+require 'timeout'
+require 'zlib'
 
 # Reads the Code Manager settings of the PE Master node group, for
 # peadm::migrate to carry across to the new primary (PE-45912). Prints:
@@ -29,26 +32,204 @@ require 'puppet'
 # Infrastructure group. Node group names and ids only. The same lines go to
 # stderr, which Bolt shows only with --stream, so peadm::migrate prints them.
 #
+# With the catalog parameter true (peadm::migrate only), it also reads the
+# values that this node's last catalog used for the two Code Manager classes,
+# wherever they were set: Hiera data in the control repo, such as
+# node-specific data (PE-45758), pe.conf, or the PE Master group's
+# configuration data. It reads the catalog this node's agent cached
+# (catalog_path), which only root can read, not the one in PuppetDB: any
+# server that PuppetDB lets submit catalogs, such as a compiler, can submit
+# one for this node, and PuppetDB leaves out Sensitive values. It adds:
+#
+#   _sensitive.catalog_settings: the settings to carry from the catalog, by
+#     Hiera key (see CATALOG_SETTINGS and from_catalog).
+#   _sensitive.key_files: by setting, the files that the carried settings,
+#     and those that hold a secret, name: private keys and OAuth token files
+#     (see FILE_SETTINGS and FILE_KEYS). Each one, and the PE Master group's
+#     r10k_private_key, is checked first (see check_files).
+#   secrets: names only of the settings that hold a secret (see SECRETS,
+#     from_catalog and secret?). They are never carried, and their values
+#     never reach the output, apart from the files they name.
+#   catalog: which catalog was read: its path, when it was cached, and the
+#     environment it was compiled in.
+#
+# It fails if the cached catalog is older than the PE Master group's
+# configuration data for a setting it carries (see check_current).
+#
+# not_carried then also names the catalog's settings that are named rather
+# than carried (NOT_CARRIED), and leaves out those the catalog carries, those
+# that have PE's default value, and those that hold a secret.
+#
 # The PE Master node group is found by where it is and what it has (see
 # find_pe_master), and by its name only where that decides between groups or
 # where its position can't be used.
 #
 # On failure, prints {"_error": {...}} and exits 1. Error messages never quote
-# class parameters or configuration data. Apart from node group names and ids,
-# the only outside text they quote is an HTTP error body and network or
-# certificate error messages.
+# class parameters, configuration data or file contents. Apart from node
+# group names and ids, and the paths of files that settings name (only when a
+# path is absolute, with no '..' segment or control character), the only
+# outside text they quote is an HTTP error body and network, certificate or
+# file error messages.
+#
+# It runs on the old primary under its agent's Ruby, which is 2.5 on PE 2019.8,
+# so it uses no to_h with a block (2.6), no filter_map (2.7), and nothing else
+# newer (see spec/unit/task/get_code_manager_config_spec.rb).
 class GetCodeManagerConfig
   CARRIED = ['r10k_remote', 'r10k_private_key', 'r10k_known_hosts', 'r10k_git_provider'].freeze
   PROFILE = 'puppet_enterprise::profile::master'
   PROFILE_SETTING = %r{\A(r10k_|code_manager_)}.freeze
   IGNORED = ['code_manager_auto_configure'].freeze
-  CODE_MANAGER_CLASSES = ['puppet_enterprise::master::code_manager', 'puppet_enterprise::master::code_management'].freeze
+  CODE_MANAGER = 'puppet_enterprise::master::code_manager'
+  CODE_MANAGEMENT = 'puppet_enterprise::master::code_management'
+  CODE_MANAGER_CLASSES = [CODE_MANAGER, CODE_MANAGEMENT].freeze
   GROUPS_PATH = '/classifier-api/v1/groups'
+  CLASSIFIER_PORT = 4433
+  CLASSIFIER_ERROR = 'peadm/classifier-request-failed'
+  CATALOG_MISSING = 'peadm/catalog-missing'
+  CATALOG_ERROR = 'peadm/catalog-unreadable'
+  CATALOG_OLD = 'peadm/catalog-out-of-date'
+  FILE_ERROR = 'peadm/invalid-key-file'
+  NETWORK_ERRORS = [
+    SystemCallError, SocketError, IOError, OpenSSL::SSL::SSLError, Timeout::Error,
+    Net::ProtocolError, Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError, Zlib::Error
+  ].freeze
   MAX_BODY = 500
   # All Nodes has this fixed id on every PE install.
   ALL_NODES_ID = '00000000-0000-4000-8000-000000000000'
   PE_MASTER_NAME = 'PE Master'
   INFRA_GROUP_NAME = 'PE Infrastructure'
+
+  # The settings carried from the catalog, by class. Only these: the others
+  # are host-specific (certname, ports, the data and cache directories), or PE
+  # sets them itself (replication, file sync, what code_management passes to
+  # code_manager). UNSET marks a setting that is undef by default, which
+  # Puppet leaves out of the catalog; one that is there and not empty was set
+  # somewhere. Any other value is PE's default (PE 2025.12), and the setting
+  # is carried only when its value differs, so that the new primary still gets
+  # PE's defaults.
+  UNSET = nil
+  CATALOG_SETTINGS = {
+    CODE_MANAGER => {
+      'sources' => UNSET,
+      'invalid_branches' => UNSET,
+      'environmentdir' => UNSET,
+      # Deprecated forms of code_management's git settings.
+      'private_key' => UNSET,
+      'git_settings' => UNSET,
+      'purge_allowlist' => ['.resource_types'],
+      'authenticate_webhook' => true,
+      'full_deploy' => false,
+      'r10k_trace' => false,
+      'deploy_pool_size' => 2,
+      'deploy_pool_cleanup_interval' => 100,
+      'download_pool_size' => 4,
+      'timeouts_fetch' => 30,
+      'timeouts_deploy' => 600,
+      'timeouts_hook' => 30,
+      'timeouts_shutdown' => 610,
+      'timeouts_wait' => 700,
+      'timeouts_sync' => 300,
+    }.freeze,
+    CODE_MANAGEMENT => {
+      # git_repositories and r10k_known_hosts default to [], which is empty.
+      'git_repositories' => UNSET,
+      'git_private_key' => UNSET,
+      'git_oauth_token' => UNSET,
+      'git_default_ref' => UNSET,
+      'git_proxy' => UNSET,
+      'forge_proxy' => UNSET,
+      'forge_baseurl' => UNSET,
+      'r10k_remote' => UNSET,
+      'r10k_proxy' => UNSET,
+      'r10k_known_hosts' => UNSET,
+      'git_provider' => UNSET,
+      'r10k_config_mode' => '0640',
+    }.freeze,
+  }.freeze
+
+  # Settings of the catalog that are named in not_carried when they are set,
+  # never carried: webhooks and a command, which can hold a credential (a
+  # webhook URL that is one, or an API key) and may work only on the old
+  # primary, and a group that the new primary may not have when PE is
+  # installed on it. Defaults as in CATALOG_SETTINGS.
+  NOT_CARRIED = {
+    CODE_MANAGER => { 'post_environment_hooks' => UNSET }.freeze,
+    CODE_MANAGEMENT => { 'r10k_postrun' => UNSET, 'r10k_config_group' => 'pe-puppet' }.freeze,
+  }.freeze
+
+  # The code_management settings that puppet_enterprise::profile::master
+  # passes down, by the profile's name for them. When the PE Master group
+  # carries the profile's setting, the catalog's value is that one, so it is
+  # not carried twice. Otherwise it is carried by its code_management name: on
+  # the new primary the profile passes undef for it, and Puppet then looks that
+  # name up in Hiera, which includes pe.conf. The exception is
+  # r10k_known_hosts: the profile passes its default, [], rather than undef, so
+  # it is carried as the profile's setting (CARRIED_AS_PROFILE).
+  PASSED_DOWN = {
+    'r10k_remote' => 'r10k_remote',
+    'git_private_key' => 'r10k_private_key',
+    'r10k_known_hosts' => 'r10k_known_hosts',
+    'git_provider' => 'r10k_git_provider',
+    'r10k_proxy' => 'r10k_proxy',
+    'r10k_postrun' => 'r10k_postrun',
+  }.freeze
+  CARRIED_AS_PROFILE = ['r10k_known_hosts'].freeze
+
+  # Settings that are secrets themselves: the Forge token (code_management
+  # passes its own to code_manager, so code_manager's is named only when
+  # code_management's is not set), and the deprecated forge_settings, which
+  # can hold it.
+  SECRETS = {
+    CODE_MANAGER => ['forge_settings', 'forge_authorization_token'],
+    CODE_MANAGEMENT => ['forge_authorization_token'],
+  }.freeze
+  # Keys of a secret in the hashes Code Manager reads Git settings from (see
+  # git_hashes). Not looked for elsewhere: the keys of sources, for example,
+  # are names that the user chose. (oauth-token is the path of a token file.)
+  SECRET_KEY = %r{\A(?:authorization[-_]token|password|passphrase)\z}i.freeze
+  # The user name and password part of a URL, with or without a scheme, up to
+  # the first @, found without parsing the URL. git@host:path gives a user name
+  # alone (git), which is not a secret.
+  URL_USERINFO = %r{\A\s*(?:[a-z][a-z0-9+.\-]*://)?([^/@\s?#]*)@}i.freeze
+  # A URL with a password that has characters a URL may not hold in it, such
+  # as / # ? or a space, which URL_USERINFO stops at.
+  URL_PASSWORD = %r{\A\s*[a-z][a-z0-9+.\-]*://[^/@\s]*:[^@\n]*@}i.freeze
+  # A user name that signals a token: the prefixes of GitHub and GitLab tokens,
+  # the fixed names GitHub and GitLab take with a token as the password, and
+  # anything of 30 characters or more, which is longer than a user name is.
+  TOKEN_USER = %r{\A(?:gh[opsu]_|github_pat_|glpat-|x-access-token\z|x-oauth|oauth2\z)|\A.{30,}\z}i.freeze
+
+  # Settings that name a file, and the keys that name one in the hashes Code
+  # Manager reads Git settings from: private keys (:key; SSH keys, and GitHub
+  # App keys), and files that hold an OAuth token (:token), which r10k reads.
+  FILE_SETTINGS = {
+    "#{CODE_MANAGEMENT}::git_private_key" => :key,
+    "#{CODE_MANAGEMENT}::git_oauth_token" => :token,
+    "#{CODE_MANAGER}::private_key" => :key,
+  }.freeze
+  FILE_KEYS = {
+    'private-key' => :key, 'private_key' => :key, 'github-app-key' => :key, 'github_app_key' => :key,
+    'oauth-token' => :token, 'oauth_token' => :token
+  }.freeze
+  MAX_FILE_SIZE = 64 * 1024
+  # An OAuth token, as r10k checks one (R10K::Git::Rugged::Credentials).
+  TOKEN = %r{\A[\w\-.~+/]+\z}.freeze
+
+  # The task's parameters, from what Bolt writes to stdin: a JSON object, or
+  # nothing.
+  def self.params_from(input)
+    return {} if input.to_s.strip.empty?
+    params = JSON.parse(input)
+    params.is_a?(Hash) ? params : {}
+  rescue JSON::ParserError
+    puts({ '_error' => { 'msg' => 'The task parameters on stdin are not JSON.', 'kind' => 'peadm/invalid-parameters' } }.to_json)
+    exit 1
+  end
+
+  # params: the task's parameters. catalog (Boolean) also reads the catalog.
+  def initialize(params = {})
+    @catalog = params['catalog'] == true
+  end
 
   def execute!
     pe_master = find_pe_master(groups)
@@ -56,10 +237,12 @@ class GetCodeManagerConfig
     params = set(set(pe_master['classes'])[PROFILE])
     data = set(pe_master['config_data']).transform_values { |value| set(value) }
     profile_data = data.fetch(PROFILE, {})
+    settings = profile_data.merge(params).slice(*CARRIED)
     result = {
-      '_sensitive' => { 'settings' => profile_data.merge(params).slice(*CARRIED) },
+      '_sensitive' => { 'settings' => settings },
       'not_carried' => not_carried(params, data),
     }
+    add_catalog(result, settings, data, pe_master) if @catalog
     result['warnings'] = warnings unless warnings.empty?
     puts result.to_json
   rescue StandardError => e
@@ -70,7 +253,9 @@ class GetCodeManagerConfig
     missing_name = " (#{e.name})" if e.is_a?(NameError) && e.name
     backtrace = e.backtrace || []
     line = backtrace.find { |frame| frame.start_with?(__FILE__) } || backtrace.first
-    error!("Unexpected error reading the Code Manager settings from #{url}: #{e.class}#{missing_name} at #{line}")
+    # What the task was reading (add_catalog sets it), or the classifier.
+    source, kind = @step || [url, CLASSIFIER_ERROR]
+    error!("Unexpected error reading the Code Manager settings from #{source}: #{e.class}#{missing_name} at #{line}", kind)
   end
 
   def groups
@@ -96,12 +281,12 @@ class GetCodeManagerConfig
 
   def request_groups
     https.get(GROUPS_PATH)
-  rescue SystemCallError, SocketError, IOError, OpenSSL::SSL::SSLError, Net::OpenTimeout, Net::ReadTimeout => e
+  rescue *NETWORK_ERRORS => e
     error!("Could not reach the classifier at #{url}: #{e.message}")
   end
 
   def https
-    https = Net::HTTP.new(Puppet.settings[:certname], 4433)
+    https = Net::HTTP.new(certname, CLASSIFIER_PORT)
     https.use_ssl = true
     https.cert = OpenSSL::X509::Certificate.new(File.read(Puppet.settings[:hostcert]))
     https.key = OpenSSL::PKey::RSA.new(File.read(Puppet.settings[:hostprivkey]))
@@ -113,6 +298,272 @@ class GetCodeManagerConfig
   end
 
   private
+
+  # Adds what the catalog says to the result (see the top of this file).
+  # data: the PE Master group's configuration data; pe_master: the group.
+  # @step names what is being read, for an unexpected error.
+  def add_catalog(result, settings, data, pe_master)
+    @step = [catalog_path, CATALOG_ERROR]
+    classes, sensitive, about = catalog_classes
+    check_current(classes, data)
+    found = from_catalog(classes, sensitive, settings)
+    @step = ['the files the settings name', FILE_ERROR]
+    refs = file_refs(found[:carried].merge(found[:secrets].compact))
+    if settings.key?('r10k_private_key')
+      refs << ["#{PROFILE}::r10k_private_key", "#{PROFILE}::r10k_private_key in the PE Master node group #{label(pe_master)}", settings['r10k_private_key'], :key]
+    end
+    check_files(refs)
+    @step = nil
+    result['_sensitive']['catalog_settings'] = found[:carried]
+    files = refs.reject { |setting, _where, _path, _kind| setting == "#{PROFILE}::r10k_private_key" }
+    result['_sensitive']['key_files'] = files.each_with_object({}) { |(setting, _where, path), paths| (paths[setting] ||= []) << path }
+    result['secrets'] = found[:secrets].keys.sort
+    result['catalog'] = about
+    result['not_carried'] = (result['not_carried'] - found[:accounted] - result['secrets'] + found[:named]).uniq
+  end
+
+  # Fails if the cached catalog is older than the PE Master group's
+  # configuration data: that data outranks Hiera data in the control repo and
+  # pe.conf, so where it sets one of the settings the catalog has, the catalog
+  # used its value, unless it was compiled before the data changed. Settings
+  # that the profile passes down are left out, since the profile's own value
+  # wins over the data.
+  def check_current(classes, data)
+    old = CATALOG_SETTINGS.flat_map do |klass, defaults|
+      set_in_data = data.fetch(klass, {})
+      names = defaults.keys.select { |name| !passed_down(klass, name) && set_in_data.key?(name) && classes[klass][name] != set_in_data[name] }
+      names.map { |name| "#{klass}::#{name}" }
+    end
+    return if old.empty?
+    error!("The catalog cached at #{catalog_path} is older than the PE Master node group's configuration data, which has other values " \
+           "for: #{old.join(', ')}. Run Puppet on #{certname}, then try again.", CATALOG_OLD)
+  end
+
+  # Sorts the catalog's settings. classes: the parameters of the two Code
+  # Manager classes, by class; sensitive: the names of those that are
+  # Sensitive, by class; settings: what the PE Master group carries. Returns,
+  # in a Hash:
+  #   carried: the settings to carry, by Hiera key;
+  #   accounted: the names that not_carried leaves out: the catalog's settings
+  #     that are carried, have PE's default value, are carried by the PE
+  #     Master group, or hold a secret, with the profile's names for those it
+  #     passes down, and the profile's names of the NOT_CARRIED settings,
+  #     which are named by their own;
+  #   named: the NOT_CARRIED settings that are set to other than the default;
+  #   secrets: the settings that hold a secret, by name, with the value of
+  #     those from CATALOG_SETTINGS (for the files they name).
+  def from_catalog(classes, sensitive, settings)
+    found = { carried: {}, accounted: [], named: [], secrets: {} }
+    SECRETS.each do |klass, names|
+      names.each { |name| found[:secrets]["#{klass}::#{name}"] = nil unless unset?(classes[klass][name]) }
+    end
+    found[:secrets].delete("#{CODE_MANAGER}::forge_authorization_token") if found[:secrets].key?("#{CODE_MANAGEMENT}::forge_authorization_token")
+    NOT_CARRIED.each do |klass, defaults|
+      defaults.each do |name, default|
+        value = classes[klass][name]
+        next if unset?(value) || value == default
+        found[:named] << "#{klass}::#{name}"
+        profile_name = passed_down(klass, name)
+        found[:accounted] << "#{PROFILE}::#{profile_name}" if profile_name
+      end
+    end
+    CATALOG_SETTINGS.each do |klass, defaults|
+      defaults.each do |name, default|
+        value = classes[klass][name]
+        next if unset?(value)
+        key = "#{klass}::#{name}"
+        profile_name = passed_down(klass, name)
+        found[:accounted] << key
+        found[:accounted] << "#{PROFILE}::#{profile_name}" if profile_name
+        # PE's default, or the PE Master group carries it as the profile's setting.
+        next if value == default || (profile_name && settings.key?(profile_name))
+        if sensitive[klass].include?(name) || secret?(name, value)
+          found[:secrets][key] = value
+        else
+          carried_key = CARRIED_AS_PROFILE.include?(name) ? "#{PROFILE}::#{name}" : key
+          found[:carried][carried_key] = value
+        end
+      end
+    end
+    found
+  end
+
+  # The profile's name for a code_management setting it passes down, or nil.
+  def passed_down(klass, name)
+    PASSED_DOWN[name] if klass == CODE_MANAGEMENT
+  end
+
+  def unset?(value)
+    value.nil? || (value.respond_to?(:empty?) && value.empty?)
+  end
+
+  # Whether a setting from CATALOG_SETTINGS holds a secret: a URL with a
+  # credential in it, or a Sensitive value, anywhere in it; or a password or
+  # token (SECRET_KEY) in the hashes Code Manager reads Git settings from.
+  def secret?(name, value)
+    credential?(value) || git_hashes(name, value).any? do |_label, hash|
+      hash.any? { |key, item| key.to_s.match?(SECRET_KEY) && !unset?(item) }
+    end
+  end
+
+  # The hashes Code Manager reads Git settings from, in a setting, as
+  # [label, hash]: the entries of git_repositories, and the deprecated
+  # git_settings and its repositories. Credential and file keys are looked
+  # for only in these. The label says which hash, such as [2] for the third
+  # entry, and holds nothing from it.
+  def git_hashes(name, value)
+    case name
+    when 'git_repositories' then entries(value, '')
+    when 'git_settings' then value.is_a?(Hash) ? [['', value]] + entries(value['repositories'], ' repositories') : []
+    else []
+    end
+  end
+
+  def entries(list, prefix)
+    Array(list).each_with_index.select { |entry, _index| entry.is_a?(Hash) }.map { |entry, index| ["#{prefix}[#{index}]", entry] }
+  end
+
+  # A URL with a credential anywhere in the value, or a value that is not
+  # plain data (Puppet writes a Sensitive value inside a hash as rich data, a
+  # hash with a __ptype key).
+  def credential?(value)
+    case value
+    when Hash then value.key?('__ptype') || value.values.any? { |item| credential?(item) }
+    when Array then value.any? { |item| credential?(item) }
+    when String then credential_url?(value)
+    else false
+    end
+  end
+
+  # A URL with a password, or with a user name that is a token. Not
+  # git@host:path, ssh://git@host/..., or https://user@host/..., where the
+  # user name is not a secret.
+  def credential_url?(text)
+    return true if text.match?(URL_PASSWORD)
+    userinfo = text[URL_USERINFO, 1]
+    return false if userinfo.nil? || userinfo.empty?
+    userinfo.include?(':') || userinfo.match?(TOKEN_USER)
+  end
+
+  # The files the settings name, as [setting, where, path, kind], each path
+  # once per setting: the setting's value (FILE_SETTINGS), or the FILE_KEYS of
+  # the hashes Code Manager reads Git settings from. where names the setting,
+  # and the entry and key in it.
+  def file_refs(settings)
+    settings.flat_map do |key, value|
+      refs = if FILE_SETTINGS.key?(key)
+               [[key, value, FILE_SETTINGS[key]]]
+             else
+               git_hashes(key.split('::').last, value).flat_map do |label, hash|
+                 FILE_KEYS.map { |file_key, kind| ["#{key}#{label} #{file_key}", hash[file_key], kind] unless unset?(hash[file_key]) }.compact
+               end
+             end
+      refs.uniq { |_where, path, _kind| path }.map { |where, path, kind| [key, where, path, kind] }
+    end
+  end
+
+  # Fails, listing every file that is not one for peadm::migrate to copy, as
+  # root, to the same path on the new primary, by where it is named, and by
+  # its path when that is safe to show.
+  def check_files(refs)
+    problems = refs.map { |_setting, where, path, kind|
+      what = (kind == :token) ? 'OAuth token file' : 'private key file'
+      unless safe_path?(path)
+        next "the #{what} named by #{where}, which is not an absolute path with no '..' segment or control character (its value is not printed)"
+      end
+      problem = file_problem(path, kind)
+      "the #{what} #{path} named by #{where}: #{problem}" if problem
+    }.compact
+    return if problems.empty?
+    error!("These files that Code Manager settings name on #{certname} are not ones to copy: #{problems.join('; ')}. Fix each file, or the " \
+           'setting that names it, then try again. A setting from the catalog is fixed where it is set (Hiera data in the control repo, ' \
+           "pe.conf, or the PE Master node group's configuration data), and then Puppet must run on #{certname} so that its cached catalog " \
+           'has the change (deploy the control repo first if the setting is in Hiera data there).', FILE_ERROR)
+  end
+
+  # An absolute path with no '..' segment or control, format, line or
+  # paragraph separator character, as peadm::migrate checks a key path.
+  def safe_path?(path)
+    path.is_a?(String) && path.start_with?('/') && !path.split('/').include?('..') && !path.match?(%r{[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]})
+  end
+
+  # Why a file at a safe_path? is not one to copy, or nil. It must be a
+  # regular file (not a symbolic link) of at most MAX_FILE_SIZE bytes that
+  # pe-puppet, which Code Manager runs as, can read and other users cannot
+  # (so that a setting that names a system file by mistake does not replace
+  # it on the new primary). A private key must begin one on its first line; a
+  # token file must hold one token, in the characters r10k allows in one. What
+  # is read is never quoted.
+  def file_problem(path, kind)
+    stat = File.lstat(path)
+    return 'it is a symbolic link' if stat.symlink?
+    return 'it is not a regular file' unless stat.file?
+    return "it is larger than #{MAX_FILE_SIZE} bytes" if stat.size > MAX_FILE_SIZE
+    return 'any user can read or write it' if stat.mode.anybits?(0o006)
+    return 'by its owner, group and mode, pe-puppet, which Code Manager runs as, cannot read it' unless pe_puppet_reads?(stat)
+    content = File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) { |file| file.read(MAX_FILE_SIZE).to_s }
+    if kind == :token
+      return nil if content.strip.match?(TOKEN)
+      return 'it does not hold one token (one line of text with no spaces)'
+    end
+    first_line = content.lines.first.to_s
+    return nil if first_line.start_with?('-----BEGIN ') && first_line.include?('PRIVATE KEY-----')
+    'its first line is not a -----BEGIN ... PRIVATE KEY----- line'
+  rescue SystemCallError => e
+    # Not e.message, which quotes the path as it is.
+    SystemCallError.new(nil, e.errno).message
+  end
+
+  # Whether the pe-puppet user can read a file, by its owner, group (pe-puppet's
+  # own, or one it is a member of) and mode. ACLs are not looked at.
+  def pe_puppet_reads?(stat)
+    user = Etc.getpwnam('pe-puppet')
+    return stat.mode.anybits?(0o400) if stat.uid == user.uid
+    stat.mode.anybits?(0o040) && (stat.gid == user.gid || Array(Etc.getgrgid(stat.gid)&.mem).include?('pe-puppet'))
+  rescue ArgumentError
+    # No pe-puppet user, or no such group.
+    false
+  end
+
+  # This node's last catalog, as its agent cached it.
+  def catalog_path
+    File.join(Puppet.settings[:client_datadir], 'catalog', "#{certname}.json")
+  end
+
+  # The parameters of the two Code Manager classes in the cached catalog, by
+  # class; the names of those that are Sensitive, by class; and which catalog
+  # it is (its path, when it was cached, and its environment). Fails if there
+  # is no catalog for this node with the profile class, so that a missing
+  # catalog is not taken for no settings. Errors never quote the catalog.
+  def catalog_classes
+    catalog = JSON.parse(File.read(catalog_path))
+    resources = catalog.is_a?(Hash) ? catalog['resources'] : nil
+    unless resources.is_a?(Array) && resources.all?(Hash)
+      error!("The catalog cached at #{catalog_path} is not a Puppet catalog (it has no list of resources).", CATALOG_ERROR)
+    end
+    unless catalog['name'] == certname
+      error!("The catalog cached at #{catalog_path} is not for #{certname}. Run Puppet on #{certname}, then try again.", CATALOG_ERROR)
+    end
+    classes = {}
+    resources.each { |resource| classes[resource['title'].to_s.downcase] = resource if resource['type'] == 'Class' }
+    catalog_missing!("has no #{PROFILE} class") unless classes.key?(PROFILE)
+    found = Hash[CODE_MANAGER_CLASSES.map { |klass| [klass, classes[klass] || {}] }]
+    about = "#{catalog_path}, cached #{File.mtime(catalog_path).utc.strftime('%Y-%m-%dT%H:%M:%SZ')}, " \
+            "compiled in the environment '#{printable(catalog['environment'])}'"
+    [found.transform_values { |resource| set(resource['parameters']) },
+     found.transform_values { |resource| Array(resource['sensitive_parameters']).map(&:to_s) },
+     about]
+  rescue Errno::ENOENT
+    catalog_missing!('does not exist')
+  rescue SystemCallError => e
+    error!("Could not read the catalog cached at #{catalog_path}: #{SystemCallError.new(nil, e.errno).message}.", CATALOG_ERROR)
+  rescue JSON::ParserError
+    error!("The catalog cached at #{catalog_path} is not JSON.", CATALOG_ERROR)
+  end
+
+  def catalog_missing!(what)
+    error!("The catalog that this node's agent cached, #{catalog_path}, #{what}. Run Puppet on #{certname}, then try again.", CATALOG_MISSING)
+  end
 
   # Finds the PE Master node group. Customers rename built-in node groups
   # (PE-47659 was a renamed PE Infrastructure group), so its name is not all
@@ -261,7 +712,7 @@ class GetCodeManagerConfig
   # Anything else (no class, or data that is not a Hash) counts as no settings.
   def set(settings)
     return {} unless settings.is_a?(Hash)
-    settings.reject { |_name, value| value.nil? || (value.respond_to?(:empty?) && value.empty?) }
+    settings.reject { |_name, value| unset?(value) }
   end
 
   def not_carried(params, data)
@@ -276,10 +727,14 @@ class GetCodeManagerConfig
   end
 
   def url
-    "https://#{Puppet.settings[:certname]}:4433#{GROUPS_PATH}"
+    "https://#{certname}:#{CLASSIFIER_PORT}#{GROUPS_PATH}"
   end
 
-  def error!(msg, kind = 'peadm/classifier-request-failed')
+  def certname
+    Puppet.settings[:certname]
+  end
+
+  def error!(msg, kind = CLASSIFIER_ERROR)
     puts({ '_error' => { 'msg' => msg, 'kind' => kind } }.to_json)
     exit 1
   end
@@ -290,5 +745,5 @@ end
 # testing of this task.
 unless ENV['RSPEC_UNIT_TEST_MODE']
   Puppet.initialize_settings
-  GetCodeManagerConfig.new.execute!
+  GetCodeManagerConfig.new(GetCodeManagerConfig.params_from($stdin.read)).execute!
 end

@@ -4,7 +4,7 @@ require 'spec_helper'
 require_relative '../../../tasks/get_code_manager_config'
 
 # PE-45912: peadm::migrate reads the old primary's Code Manager settings with
-# this task, so it can install the new primary with the same r10k remote.
+# this task, so it can install the new primary with the same settings.
 describe GetCodeManagerConfig do
   # A plain `let`, not `subject`: examples stub methods on this object, which
   # RuboCop's RSpec/SubjectStub cop disallows on the example group's subject.
@@ -76,6 +76,7 @@ describe GetCodeManagerConfig do
 
   before(:each) do
     allow(Puppet).to receive(:settings).and_return(certname: 'primary.example.com',
+                                                    client_datadir: '/opt/puppetlabs/puppet/cache/client_data',
                                                     hostcert: '/etc/puppetlabs/puppet/ssl/certs/primary.pem',
                                                     hostprivkey: '/etc/puppetlabs/puppet/ssl/private_keys/primary.pem',
                                                     localcacert: '/etc/puppetlabs/puppet/ssl/certs/ca.pem')
@@ -674,5 +675,696 @@ describe GetCodeManagerConfig do
     expect(https_dbl).to receive(:verify_mode=).with(OpenSSL::SSL::VERIFY_PEER)
 
     run_task
+  end
+
+  # The task runs under the old primary's agent Ruby: 2.5 on PE 2019.8.
+  it 'uses no Ruby method newer than 2.5' do
+    # IO.binread: File.read is stubbed for these examples.
+    source = IO.binread(File.join(__dir__, '../../../tasks/get_code_manager_config.rb'))
+    expect(source).not_to match(%r{\.filter_map\b|\.to_h\s*(\{|do\b)|\.tally\b|\.then\b|\bdef \w+[?!]?(\(.*\))? =})
+  end
+
+  it 'runs with the parameters Bolt writes to stdin' do
+    # IO.binread: File.read is stubbed for these examples.
+    source = IO.binread(File.join(__dir__, '../../../tasks/get_code_manager_config.rb'))
+    expect(source).to match(%r{^\s*GetCodeManagerConfig\.new\(GetCodeManagerConfig\.params_from\(\$stdin\.read\)\)\.execute!$})
+  end
+
+  describe 'the catalog parameter' do
+    let(:catalog_path) { '/opt/puppetlabs/puppet/cache/client_data/catalog/primary.example.com.json' }
+
+    it 'reads no catalog, and adds nothing to the output, without catalog' do
+      stub_groups(pe_master(classes: profile(carried)))
+      expect(File).not_to receive(:read).with(catalog_path)
+
+      output, = run_task
+
+      expect(JSON.parse(output.first)).to eq('_sensitive' => { 'settings' => carried }, 'not_carried' => [])
+    end
+
+    ['{"catalog":false}', '{"catalog":"true"}', '{"_task":"peadm::get_code_manager_config"}', ''].each do |input|
+      it "reads no catalog for #{input.inspect}" do
+        stub_groups(pe_master)
+        expect(File).not_to receive(:read).with(catalog_path)
+        task = described_class.new(described_class.params_from(input))
+        allow(STDOUT).to receive(:puts)
+
+        task.execute!
+      end
+    end
+
+    it 'reads the catalog for {"catalog":true}' do
+      stub_groups(pe_master)
+      expect(File).to receive(:read).with(catalog_path).and_raise(Errno::ENOENT, catalog_path)
+      task = described_class.new(described_class.params_from('{"catalog":true,"_task":"peadm::get_code_manager_config"}'))
+      allow(STDOUT).to receive(:puts)
+
+      expect { task.execute! }.to raise_error(SystemExit)
+    end
+
+    it 'fails with the _error JSON when stdin is not JSON' do
+      output = []
+      allow(STDOUT).to receive(:puts) { |text| output << text }
+
+      expect { described_class.params_from('{catalog: true') }.to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+      expect(JSON.parse(output.first)['_error']['kind']).to eq('peadm/invalid-parameters')
+    end
+
+    it 'reads a JSON object, and anything else as no parameters' do
+      expect(described_class.params_from('{"catalog":true}')).to eq('catalog' => true)
+      expect(described_class.params_from('[1]')).to eq({})
+      expect(described_class.params_from("  \n")).to eq({})
+    end
+  end
+
+  # The constants describe PE's classes; these are the ways they depend on one
+  # another.
+  describe 'the setting lists' do
+    let(:catalog_names) { described_class::CATALOG_SETTINGS.transform_values(&:keys) }
+
+    it 'passes down only code_management settings it carries or names' do
+      code_management = catalog_names[described_class::CODE_MANAGEMENT] + described_class::NOT_CARRIED[described_class::CODE_MANAGEMENT].keys
+      expect(described_class::PASSED_DOWN.keys - code_management).to eq([])
+      expect(described_class::CARRIED_AS_PROFILE - described_class::PASSED_DOWN.keys).to eq([])
+    end
+
+    it 'never carries a setting it names as a secret or as not carried' do
+      [described_class::SECRETS, described_class::NOT_CARRIED.transform_values(&:keys)].each do |names|
+        names.each { |klass, settings| expect(catalog_names[klass] & settings).to eq([]) }
+      end
+    end
+
+    it 'names file settings that it carries' do
+      carried = catalog_names.flat_map { |klass, names| names.map { |name| "#{klass}::#{name}" } }
+      expect(described_class::FILE_SETTINGS.keys - carried).to eq([])
+    end
+  end
+
+  # PE-49231 multi-repo: the Code Manager settings can be set outside the PE
+  # Master node group, such as in node-specific Hiera in the control repo
+  # (PE-45758), so with catalog: true the task also reads the values the old
+  # primary's last catalog used, from the catalog its agent cached.
+  describe 'with catalog: true' do
+    let(:task) { described_class.new('catalog' => true) }
+    let(:catalog_path) { '/opt/puppetlabs/puppet/cache/client_data/catalog/primary.example.com.json' }
+    let(:code_manager) { 'puppet_enterprise::master::code_manager' }
+    let(:code_management) { 'puppet_enterprise::master::code_management' }
+    let(:profile_name) { 'puppet_enterprise::profile::master' }
+
+    let(:sources) do
+      {
+        'control' => { 'remote' => 'git@git.example.com:control-repo.git', 'prefix' => false, 'ignore_branch_prefixes' => ['cm_ai'] },
+        'keys' => { 'remote' => 'ssh://git@git.example.com/keys.git', 'prefix' => true },
+      }
+    end
+
+    # What a PE 2025.12.2 primary's catalog has for the two classes when nothing
+    # is set: the parameters that have a default, and those PE passes down.
+    # Puppet leaves out the ones that are undef.
+    let(:code_manager_params) do
+      {
+        'certname' => 'primary.example.com', 'webserver_ssl_host' => '0.0.0.0', 'webserver_ssl_port' => 8170,
+        'datadir' => '/opt/puppetlabs/server/data/code-manager/', 'cachedir' => '/opt/puppetlabs/server/data/code-manager/cache',
+        'authenticate_webhook' => true, 'full_deploy' => false, 'r10k_trace' => false,
+        'deploy_pool_size' => 2, 'deploy_pool_cleanup_interval' => 100, 'download_pool_size' => 4,
+        'timeouts_fetch' => 30, 'timeouts_deploy' => 600, 'timeouts_hook' => 30, 'timeouts_shutdown' => 610,
+        'timeouts_wait' => 700, 'timeouts_sync' => 300, 'purge_allowlist' => ['.resource_types'],
+        'puppet_master_port' => 8140, 'git_settings_from_code_mgmt' => { 'private-key' => '/SECRET-PASSED-DOWN.rsa' },
+        'remote' => 'git@git.example.com:SECRET-PASSED-DOWN.git',
+      }
+    end
+    let(:code_management_params) do
+      {
+        'certname' => 'primary.example.com', 'code_manager_certname' => 'primary.example.com', 'primary_certname' => 'primary.example.com',
+        'code_manager_auto_configure' => true, 'file_sync_enabled' => true, 'replication_mode' => 'none', 'provisioned_replicas' => [],
+        'puppetserver_codedir' => '/etc/puppetlabs/puppetserver/code', 'ssl_listen_port' => 8140,
+        'git_repositories' => [], 'r10k_known_hosts' => [], 'r10k_config_mode' => '0640', 'r10k_config_group' => 'pe-puppet',
+        'file_sync_copy_method' => 'shell-cp', 'file_sync_versioned_sync_pool' => 2, 'cert_data_discard_history' => true,
+      }
+    end
+
+    def title(klass)
+      klass.split('::').map(&:capitalize).join('::')
+    end
+
+    # The old primary's cached catalog: the profile class, and the two Code
+    # Manager classes with these settings on top of what PE always has.
+    # sensitive: the names of Sensitive parameters, by class (:cm or :cmg).
+    def stub_catalog(cm: {}, cmg: {}, profile_class: true, code_manager_class: true, name: 'primary.example.com', sensitive: {})
+      resources = [
+        { 'type' => 'File', 'title' => '/etc/puppetlabs/r10k/r10k.yaml', 'parameters' => { 'content' => 'SECRET' }, 'sensitive_parameters' => ['content'] },
+        { 'type' => 'Class', 'title' => title(code_management), 'parameters' => code_management_params.merge(cmg), 'sensitive_parameters' => sensitive[:cmg] },
+      ]
+      if code_manager_class
+        resources << { 'type' => 'Class', 'title' => title(code_manager), 'parameters' => code_manager_params.merge(cm), 'sensitive_parameters' => sensitive[:cm] }
+      end
+      resources << { 'type' => 'Class', 'title' => title(profile_name), 'parameters' => {} } if profile_class
+      resources.each { |resource| resource.delete('sensitive_parameters') if resource['sensitive_parameters'].nil? }
+      allow(File).to receive(:read).with(catalog_path).and_return({ 'name' => name, 'environment' => 'production', 'resources' => resources }.to_json)
+      allow(File).to receive(:mtime).with(catalog_path).and_return(Time.utc(2026, 12, 4, 5, 30, 0))
+    end
+
+    def result
+      output, status = run_task
+      expect(status).to be_nil
+      expect(output.size).to eq(1)
+      JSON.parse(output.first)
+    end
+
+    before(:each) do
+      # The files are not on this machine; 'checking the files' tests the check.
+      allow(task).to receive(:file_problem).and_return(nil)
+      stub_groups(pe_master)
+    end
+
+    it 'carries settings set outside the PE Master group, keyed by class, and names the files they use' do
+      stub_catalog(
+        cm: { 'sources' => sources, 'deploy_pool_size' => 3 },
+        cmg: { 'git_private_key' => '/etc/puppetlabs/puppetserver/ssh/id-control_repo.rsa', 'r10k_known_hosts' => known_hosts },
+      )
+
+      expect(result).to eq(
+        '_sensitive' => {
+          'settings' => {},
+          'catalog_settings' => {
+            "#{code_manager}::sources" => sources,
+            "#{code_manager}::deploy_pool_size" => 3,
+            "#{code_management}::git_private_key" => '/etc/puppetlabs/puppetserver/ssh/id-control_repo.rsa',
+            # profile::master always passes its own value (default []) down, so
+            # this one has to be set on the profile.
+            "#{profile_name}::r10k_known_hosts" => known_hosts,
+          },
+          'key_files' => { "#{code_management}::git_private_key" => ['/etc/puppetlabs/puppetserver/ssh/id-control_repo.rsa'] },
+        },
+        'not_carried' => [],
+        'secrets' => [],
+        'catalog' => "#{catalog_path}, cached 2026-12-04T05:30:00Z, compiled in the environment 'production'",
+      )
+    end
+
+    it 'reads the catalog that the agent cached for this node, not PuppetDB' do
+      stub_catalog(cm: { 'sources' => sources })
+      expect(Net::HTTP).not_to receive(:new).with('primary.example.com', 8081)
+
+      expect(result['_sensitive']['catalog_settings']).to eq("#{code_manager}::sources" => sources)
+    end
+
+    it 'carries nothing when only what PE always has is in the catalog' do
+      stub_catalog
+
+      expect(result['_sensitive']).to eq('settings' => {}, 'catalog_settings' => {}, 'key_files' => {})
+    end
+
+    it 'reads a catalog without code_manager, as when Code Manager is off' do
+      stub_catalog(code_manager_class: false, cmg: { 'git_proxy' => 'http://proxy.example.com:3128' })
+
+      expect(result['_sensitive']['catalog_settings']).to eq("#{code_management}::git_proxy" => 'http://proxy.example.com:3128')
+    end
+
+    it "leaves out empty settings and settings that equal PE's default, and carries ones that differ" do
+      stub_catalog(
+        cm: { 'sources' => {}, 'invalid_branches' => '', 'post_environment_hooks' => [], 'timeouts_sync' => 300,
+              'purge_allowlist' => ['.resource_types', '.git'], 'full_deploy' => true },
+        cmg: { 'git_repositories' => [], 'r10k_config_mode' => '0600' },
+      )
+
+      expect(result['_sensitive']['catalog_settings']).to eq(
+        "#{code_manager}::purge_allowlist" => ['.resource_types', '.git'],
+        "#{code_manager}::full_deploy" => true,
+        "#{code_management}::r10k_config_mode" => '0600',
+      )
+    end
+
+    it 'leaves out settings that are host-specific or that PE sets itself' do
+      stub_catalog(cm: { 'certname' => 'old.example.com', 'datadir' => '/srv/cm/', 'webserver_ssl_port' => 9999 },
+                   cmg: { 'replication_mode' => 'source', 'provisioned_replicas' => ['replica.example.com'], 'environmentpath' => '/srv/envs' })
+
+      expect(result['_sensitive']['catalog_settings']).to eq({})
+    end
+
+    it 'skips what the PE Master group already carries, which the profile passes down, even with a credential in it' do
+      remote = 'https://user:SECRET@git.example.com/control.git'
+      stub_groups(pe_master(classes: profile(carried.merge('r10k_remote' => remote))))
+      stub_catalog(cmg: {
+                     'r10k_remote' => remote, 'git_private_key' => carried['r10k_private_key'],
+                     'r10k_known_hosts' => known_hosts, 'git_provider' => 'rugged'
+                   })
+
+      expect(result).to eq(
+        '_sensitive' => { 'settings' => carried.merge('r10k_remote' => remote), 'catalog_settings' => {}, 'key_files' => {} },
+        'not_carried' => [],
+        'secrets' => [],
+        'catalog' => "#{catalog_path}, cached 2026-12-04T05:30:00Z, compiled in the environment 'production'",
+      )
+    end
+
+    it 'carries what the profile passes down as code_management settings when the PE Master group does not set them' do
+      stub_catalog(cmg: { 'r10k_remote' => 'git@git.example.com:control.git', 'git_provider' => 'shellgit',
+                          'r10k_proxy' => 'http://proxy.example.com:3128' })
+
+      expect(result['_sensitive']['catalog_settings']).to eq(
+        "#{code_management}::r10k_remote" => 'git@git.example.com:control.git',
+        "#{code_management}::git_provider" => 'shellgit',
+        "#{code_management}::r10k_proxy" => 'http://proxy.example.com:3128',
+      )
+    end
+
+    it 'no longer names settings on the PE Master group that the catalog carries, and keeps the others' do
+      stub_groups(pe_master(
+        classes: profile('r10k_proxy' => 'http://proxy.example.com:3128', 'code_manager_certname' => 'cm.example.com'),
+        config_data: { code_manager => { 'sources' => sources, 'timeouts_sync' => 300, 'certname' => 'cm.example.com' } },
+      ))
+      stub_catalog(cm: { 'sources' => sources }, cmg: { 'r10k_proxy' => 'http://proxy.example.com:3128' })
+
+      expect(result['not_carried']).to eq([
+                                            "#{code_manager}::certname",
+                                            "#{profile_name}::code_manager_certname",
+                                          ])
+    end
+
+    # The group's configuration data outranks Hiera data and pe.conf, so a
+    # catalog with another value was compiled before the data changed.
+    it "fails when the catalog is older than the PE Master group's configuration data, naming the settings" do
+      stub_groups(pe_master(config_data: {
+                              code_manager => { 'timeouts_sync' => 900, 'sources' => sources },
+                              code_management => { 'git_proxy' => 'http://gitproxy.example.com:3128' },
+                            }))
+      stub_catalog(cm: { 'timeouts_sync' => 450, 'sources' => sources })
+
+      expect_error(["The catalog cached at #{catalog_path} is older than the PE Master node group's configuration data, which has other " \
+                    "values for: #{code_manager}::timeouts_sync, #{code_management}::git_proxy. Run Puppet on primary.example.com, then try again."],
+                   'peadm/catalog-out-of-date')
+    end
+
+    it 'does not compare what the profile passes down, which wins over configuration data' do
+      stub_groups(pe_master(config_data: { code_management => { 'r10k_remote' => 'git@data.example.com:c.git' } }))
+      stub_catalog(cmg: { 'r10k_remote' => 'git@profile.example.com:c.git' })
+
+      expect(result['_sensitive']['catalog_settings']).to eq("#{code_management}::r10k_remote" => 'git@profile.example.com:c.git')
+    end
+
+    # Webhooks and a command can hold a credential and may only work on the old
+    # primary; a group may not exist on the new one when PE is installed.
+    it 'names, and does not carry, post_environment_hooks, r10k_postrun and r10k_config_group, once each' do
+      stub_groups(pe_master(classes: profile('r10k_postrun' => ['/usr/local/bin/notify']),
+                            config_data: { code_management => { 'r10k_config_group' => 'git-admins' } }))
+      stub_catalog(cm: { 'post_environment_hooks' => [{ 'url' => 'https://hooks.example.com/SECRET' }] },
+                   cmg: { 'r10k_postrun' => ['/usr/local/bin/notify'], 'r10k_config_group' => 'git-admins' })
+
+      output, = run_task
+
+      parsed = JSON.parse(output.first)
+      expect(parsed['_sensitive']['catalog_settings']).to eq({})
+      # The PE Master group's r10k_postrun is named once, by the catalog's name.
+      expect(parsed['not_carried']).to eq([
+                                            "#{code_management}::r10k_config_group",
+                                            "#{code_manager}::post_environment_hooks",
+                                            "#{code_management}::r10k_postrun",
+                                          ])
+      expect(output.first).not_to include('SECRET')
+    end
+
+    it 'names the private key and OAuth token files of every setting it carries, only where Code Manager reads them' do
+      stub_catalog(
+        cm: {
+          'private_key' => '/keys/deprecated.rsa',
+          'git_settings' => { 'private-key' => '/keys/git_settings.rsa', 'oauth_token' => '/tokens/settings',
+                              'repositories' => [{ 'remote' => 'r1', 'private-key' => '/keys/r1.rsa' }] },
+          # A source named like a file key is a name, not a file.
+          'sources' => { 'private_key' => { 'remote' => 'git@a.example.com:a.git' } },
+        },
+        cmg: {
+          'git_private_key' => '/keys/global.rsa',
+          'git_oauth_token' => '/tokens/global',
+          'git_repositories' => [
+            { 'remote' => 'git@a.example.com:a.git', 'private-key' => '/keys/a.rsa' },
+            { 'remote' => 'git@b.example.com:b.git', 'private_key' => '/keys/b.rsa' },
+            { 'remote' => 'https://c.example.com/c.git', 'oauth-token' => '/tokens/c' },
+            { 'remote' => 'https://d.example.com/d.git', 'github-app-key' => '/keys/app.pem', 'github-app-id' => '123' },
+            { 'remote' => 'https://e.example.com/e.git' },
+          ],
+        },
+      )
+
+      expect(result['_sensitive']['key_files']).to eq(
+        "#{code_manager}::private_key" => ['/keys/deprecated.rsa'],
+        "#{code_manager}::git_settings" => ['/keys/git_settings.rsa', '/tokens/settings', '/keys/r1.rsa'],
+        "#{code_management}::git_private_key" => ['/keys/global.rsa'],
+        "#{code_management}::git_oauth_token" => ['/tokens/global'],
+        "#{code_management}::git_repositories" => ['/keys/a.rsa', '/keys/b.rsa', '/tokens/c', '/keys/app.pem'],
+      )
+      expect(result['secrets']).to eq([])
+      expect(result['_sensitive']['catalog_settings'].keys).to include("#{code_management}::git_oauth_token", "#{code_management}::git_repositories")
+    end
+
+    it 'checks private keys and OAuth token files as their kind' do
+      stub_catalog(cmg: { 'git_private_key' => '/keys/global.rsa', 'git_oauth_token' => '/tokens/global' })
+      expect(task).to receive(:file_problem).with('/keys/global.rsa', :key).and_return(nil)
+      expect(task).to receive(:file_problem).with('/tokens/global', :token).and_return(nil)
+
+      result
+    end
+
+    describe 'settings that hold a secret' do
+      it 'names them, never carries them, and never prints their values' do
+        stub_catalog(
+          cm: {
+            'git_settings' => { 'password' => 'SECRET-1' },
+            'forge_settings' => { 'authorization-token' => 'SECRET-2' },
+          },
+          cmg: {
+            'forge_authorization_token' => 'SECRET-4',
+            'git_repositories' => [{ 'remote' => 'https://a.example.com/a.git', 'authorization_token' => 'SECRET-5' }],
+          },
+          sensitive: { cm: ['forge_settings'], cmg: ['forge_authorization_token'] },
+        )
+
+        output, = run_task
+
+        parsed = JSON.parse(output.first)
+        # Sorted: code_management comes before code_manager.
+        expect(parsed['secrets']).to eq([
+                                          "#{code_management}::forge_authorization_token",
+                                          "#{code_management}::git_repositories",
+                                          "#{code_manager}::forge_settings",
+                                          "#{code_manager}::git_settings",
+                                        ])
+        expect(parsed['_sensitive']['catalog_settings']).to eq({})
+        expect(output.first).not_to include('SECRET')
+      end
+
+      # code_management passes its own Forge token to code_manager.
+      it "names code_manager's Forge token only when code_management's is not set" do
+        stub_catalog(cm: { 'forge_authorization_token' => 'SECRET' }, sensitive: { cm: ['forge_authorization_token'] })
+
+        expect(result['secrets']).to eq(["#{code_manager}::forge_authorization_token"])
+      end
+
+      it "names only code_management's Forge token when both are set" do
+        stub_catalog(cm: { 'forge_authorization_token' => 'SECRET' }, cmg: { 'forge_authorization_token' => 'SECRET' },
+                     sensitive: { cm: ['forge_authorization_token'], cmg: ['forge_authorization_token'] })
+
+        expect(result['secrets']).to eq(["#{code_management}::forge_authorization_token"])
+      end
+
+      {
+        'a password in a git_repositories entry' => ['git_repositories', [{ 'remote' => 'https://a.example.com/a.git', 'password' => 'SECRET' }]],
+        'a passphrase in a git_repositories entry' => ['git_repositories', [{ 'remote' => 'git@a.example.com:a.git', 'Passphrase' => 'SECRET' }]],
+        'an authorization-token in a git_repositories entry' => ['git_repositories', [{ 'remote' => 'git@a.example.com:a.git', 'authorization-token' => 'SECRET' }]],
+        'a GitLab token as the user name of a source remote' => ['sources', { 'control' => { 'remote' => 'https://glpat-SECRET12345678ab@gitlab.example.com/c.git' } }],
+        'a password in a repository of the deprecated git_settings' => [
+          'git_settings', { 'repositories' => [{ 'remote' => 'https://a.example.com/a.git', 'password' => 'SECRET' }] }
+        ],
+        'a password in a git_repositories remote' => ['git_repositories', [{ 'remote' => 'https://user:SECRET@a.example.com/a.git' }]],
+        'a password in an ssh remote' => ['git_repositories', [{ 'remote' => 'ssh://git:SECRET@git.example.com/a.git' }]],
+        'a token as the user name of an https source remote' => ['sources', { 'control' => { 'remote' => 'https://ghp_SECRET@git.example.com/c.git' } }],
+        'a long token as the user name of an http proxy' => ['r10k_proxy', "http://#{'SECRET' * 8}@proxy.example.com:3128"],
+        'a proxy with a password' => ['r10k_proxy', 'http://user:SECRET@proxy.example.com:3128'],
+        'a proxy with a password and no scheme' => ['git_proxy', 'svc:SECRET@proxy.example.com:3128'],
+        'a password that a URL may not hold' => ['git_proxy', 'http://svc:SE^CR{E}T@proxy.example.com:3128'],
+        'a password with an @ in it' => ['sources', { 'control' => { 'remote' => 'https://oauth2:SEC@RET@gitlab.example.com/c.git' } }],
+        'a password with a / in it' => ['git_proxy', 'https://u:SE/CRET@proxy.example.com:3128'],
+        'a password with a # in it' => ['git_proxy', 'https://u:SE#CRET@proxy.example.com:3128'],
+        'a password with a ? in it' => ['git_proxy', 'https://u:SE?CRET@proxy.example.com:3128'],
+        'a password with a space in it' => ['git_proxy', 'https://u:SE CRET@proxy.example.com:3128'],
+        'a Forge URL with a password' => ['forge_baseurl', 'https://svc:SECRET@artifactory.example.com/forge'],
+        'a Sensitive value inside a hash' => ['sources', { 'control' => { 'remote' => { '__ptype' => 'Sensitive', '__pvalue' => 'SECRET' } } }],
+      }.each do |what, (name, value)|
+        it "finds #{what}" do
+          klass = ['sources', 'git_settings'].include?(name) ? code_manager : code_management
+          stub_catalog((klass == code_manager) ? :cm : :cmg => { name => value })
+
+          output, = run_task
+
+          parsed = JSON.parse(output.first)
+          expect(parsed['secrets']).to eq(["#{klass}::#{name}"])
+          expect(parsed['_sensitive']['catalog_settings']).to eq({})
+          expect(output.first).not_to include('SECRET')
+        end
+      end
+
+      it 'finds a setting that the catalog marks Sensitive' do
+        stub_catalog(cm: { 'sources' => sources }, sensitive: { cm: ['sources'] })
+
+        expect(result['secrets']).to eq(["#{code_manager}::sources"])
+      end
+
+      it 'carries sources and entries whose names only look like secrets, and remotes with no credential' do
+        named = {
+          'hiera_secrets' => { 'remote' => 'git@git.example.com:secrets.git', 'prefix' => true },
+          'password' => { 'remote' => 'ssh://git@git.example.com/password.git' },
+          'token' => { 'remote' => 'https://git.example.com/token.git' },
+          'bitbucket' => { 'remote' => 'https://myuser@bitbucket.org/team/control.git' },
+        }
+        repositories = [{ 'remote' => 'git@a.example.com:a.git', 'token_file_hint' => 'x', 'old_password_hint' => 'y' }]
+        stub_catalog(cm: { 'sources' => named }, cmg: { 'git_repositories' => repositories })
+
+        expect(result['secrets']).to eq([])
+        expect(result['_sensitive']['catalog_settings']).to eq("#{code_manager}::sources" => named, "#{code_management}::git_repositories" => repositories)
+      end
+
+      it 'still names the files of a setting that holds a secret, so that they are copied' do
+        repositories = [
+          { 'remote' => 'https://a.example.com/a.git', 'password' => 'SECRET' },
+          { 'remote' => 'git@b.example.com:b.git', 'private-key' => '/keys/b.rsa' },
+        ]
+        stub_catalog(cmg: { 'git_repositories' => repositories })
+
+        expect(result['_sensitive']['key_files']).to eq("#{code_management}::git_repositories" => ['/keys/b.rsa'])
+      end
+
+      it "names a secret in the PE Master group's configuration data once, as a secret" do
+        stub_groups(pe_master(config_data: { code_management => { 'forge_authorization_token' => 'SECRET' } }))
+        stub_catalog(cmg: { 'forge_authorization_token' => 'SECRET' }, sensitive: { cmg: ['forge_authorization_token'] })
+
+        expect(result['not_carried']).to eq([])
+        expect(result['secrets']).to eq(["#{code_management}::forge_authorization_token"])
+      end
+    end
+
+    describe 'checking the files' do
+      let(:dir) { Dir.mktmpdir('pe45912-files') }
+      let(:pe_puppet) { Struct.new(:uid, :gid).new(Process.uid, Process.gid) }
+      # Files are written 0600, as keys and tokens are kept.
+      let(:key) { write(File.join(dir, 'id.rsa'), "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n-----END OPENSSH PRIVATE KEY-----\n") }
+
+      def write(path, content)
+        File.write(path, content)
+        File.chmod(0o600, path)
+        path
+      end
+
+      before(:each) do
+        allow(task).to receive(:file_problem).and_call_original
+        allow(Etc).to receive(:getpwnam).with('pe-puppet').and_return(pe_puppet)
+      end
+      after(:each) { FileUtils.rm_rf(dir) }
+
+      it 'accepts a private key and a token file' do
+        token = File.join(dir, 'token').tap { |path| File.write(path, "ghp_SECRET-x.y~z+/\n", perm: 0o600) }
+        stub_catalog(cmg: { 'git_private_key' => key, 'git_oauth_token' => token })
+
+        expect(result['_sensitive']['key_files']).to eq("#{code_management}::git_private_key" => [key], "#{code_management}::git_oauth_token" => [token])
+      end
+
+      {
+        'a directory' => [->(dir) { dir }, 'it is not a regular file'],
+        'a missing file' => [->(dir) { File.join(dir, 'missing.rsa') }, 'No such file or directory'],
+        'a symbolic link to a key' => [->(dir) { File.join(dir, 'link.rsa').tap { |path| File.symlink(File.join(dir, 'id.rsa'), path) } }, 'it is a symbolic link'],
+        'a file that is not a private key' => [->(dir) { File.join(dir, 'shadow').tap { |path| File.write(path, "root:SECRET:19000::::::\n", perm: 0o600) } },
+                                               'its first line is not a -----BEGIN ... PRIVATE KEY----- line'],
+        'a certificate' => [->(dir) { File.join(dir, 'ca.pem').tap { |path| File.write(path, "-----BEGIN CERTIFICATE-----\nSECRET\n", perm: 0o600) } },
+                            'its first line is not a -----BEGIN ... PRIVATE KEY----- line'],
+        'a comment that names a key' => [->(dir) { File.join(dir, 'note').tap { |path| File.write(path, "# not -----BEGIN RSA PRIVATE KEY-----\n", perm: 0o600) } },
+                                         'its first line is not a -----BEGIN ... PRIVATE KEY----- line'],
+        'a file that is too big for a key' => [->(dir) { File.join(dir, 'big').tap { |path| File.write(path, "-----BEGIN RSA PRIVATE KEY-----\n#{'A' * 70_000}", perm: 0o600) } },
+                                               'it is larger than 65536 bytes'],
+      }.each do |what, (path_for, problem)|
+        it "fails, naming the setting and the path but not the contents, for #{what}" do
+          key # the symbolic link points at it
+          path = path_for.call(dir)
+          stub_catalog(cmg: { 'git_repositories' => [{ 'remote' => 'git@a.example.com:a.git', 'private-key' => key }, { 'remote' => 'r', 'private-key' => path }] })
+
+          msg = expect_error(["These files that Code Manager settings name on primary.example.com are not ones to copy: the private key file #{path} " \
+                              "named by #{code_management}::git_repositories[1] private-key: #{problem}. "], 'peadm/invalid-key-file')
+          expect(msg).not_to include('SECRET', "#{dir}/id.rsa:")
+          expect(msg).to include('then Puppet must run on primary.example.com')
+        end
+      end
+
+      context 'when pe-puppet is neither the owner nor in the group' do
+        let(:pe_puppet) { Struct.new(:uid, :gid).new(Process.uid + 1, Process.gid + 1) }
+
+        it 'fails for a file that only its owner and group can read' do
+          File.chmod(0o640, key)
+          allow(Etc).to receive(:getgrgid).with(Process.gid).and_return(Struct.new(:mem).new(['someone']))
+          stub_catalog(cmg: { 'git_private_key' => key })
+
+          expect_error(["the private key file #{key} named by #{code_management}::git_private_key: by its owner, group and mode, pe-puppet, " \
+                        'which Code Manager runs as, cannot read it.'], 'peadm/invalid-key-file')
+        end
+
+        it 'accepts a file that pe-puppet reads through its own group' do
+          File.chmod(0o640, key)
+          allow(Etc).to receive(:getpwnam).with('pe-puppet').and_return(Struct.new(:uid, :gid).new(Process.uid + 1, File.stat(key).gid))
+          stub_catalog(cmg: { 'git_private_key' => key })
+
+          expect(result['_sensitive']['key_files']).to eq("#{code_management}::git_private_key" => [key])
+        end
+
+        it 'accepts a file that pe-puppet reads through a group it is a member of' do
+          File.chmod(0o640, key)
+          allow(Etc).to receive(:getgrgid).with(Process.gid).and_return(Struct.new(:mem).new(['pe-puppet']))
+          stub_catalog(cmg: { 'git_private_key' => key })
+
+          expect(result['_sensitive']['key_files']).to eq("#{code_management}::git_private_key" => [key])
+        end
+      end
+
+      it 'fails for a file that any user can read, such as /etc/passwd named as a token file' do
+        token = File.join(dir, 'passwd').tap { |path| File.write(path, "root\n", perm: 0o600) }
+        File.chmod(0o644, token)
+        stub_catalog(cmg: { 'git_oauth_token' => token })
+
+        expect_error(["the OAuth token file #{token} named by #{code_management}::git_oauth_token: any user can read or write it."], 'peadm/invalid-key-file')
+      end
+
+      it 'fails for a file that pe-puppet owns but cannot read' do
+        File.chmod(0o040, key)
+        stub_catalog(cmg: { 'git_private_key' => key })
+
+        expect_error(["the private key file #{key} named by #{code_management}::git_private_key: by its owner, group and mode, pe-puppet, " \
+                      'which Code Manager runs as, cannot read it.'], 'peadm/invalid-key-file')
+      end
+
+      it 'fails, naming the error but not the path twice, when the file cannot be opened' do
+        stub_catalog(cmg: { 'git_private_key' => key })
+        allow(File).to receive(:open).and_call_original
+        allow(File).to receive(:open).with(key, anything).and_raise(Errno::EACCES, key)
+
+        expect_error(["the private key file #{key} named by #{code_management}::git_private_key: Permission denied."], 'peadm/invalid-key-file')
+      end
+
+      it 'fails for an OAuth token file that is a symbolic link' do
+        link = File.join(dir, 'token-link').tap { |path| File.symlink(key, path) }
+        stub_catalog(cmg: { 'git_oauth_token' => link })
+
+        expect_error(["the OAuth token file #{link} named by #{code_management}::git_oauth_token: it is a symbolic link."], 'peadm/invalid-key-file')
+      end
+
+      {
+        'a key' => "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n-----END OPENSSH PRIVATE KEY-----\n",
+        'text with spaces' => "root:x:0:0:root SECRET:/root:/bin/bash\n",
+        'several lines' => "SECRET\nSECRET\n",
+        'nothing' => "\n",
+        'characters a token does not have' => "SECRET;rm -rf\n",
+      }.each do |what, content|
+        it "fails for an OAuth token file that holds #{what}, without its content" do
+          token = File.join(dir, 'token').tap { |path| File.write(path, content, perm: 0o600) }
+          stub_catalog(cmg: { 'git_repositories' => [{ 'remote' => 'https://a.example.com/a.git', 'oauth-token' => token }] })
+
+          msg = expect_error(["the OAuth token file #{token} named by #{code_management}::git_repositories[0] oauth-token: " \
+                              'it does not hold one token (one line of text with no spaces).'], 'peadm/invalid-key-file')
+          expect(msg).not_to include('SECRET')
+        end
+      end
+
+      it 'lists every file that is not one to copy, in one error' do
+        directory = File.join(dir, 'sub').tap { |path| Dir.mkdir(path) }
+        stub_catalog(cmg: { 'git_private_key' => directory,
+                            'git_repositories' => [{ 'remote' => 'r', 'private-key' => File.join(dir, 'missing.rsa') }, { 'remote' => 's', 'private-key' => 'SECRET' }] })
+
+        expect_error(["are not ones to copy: the private key file #{dir}/missing.rsa named by #{code_management}::git_repositories[0] private-key: " \
+                      "No such file or directory; the private key file named by #{code_management}::git_repositories[1] private-key, which is not an " \
+                      "absolute path with no '..' segment or control character (its value is not printed); the private key file #{directory} named by " \
+                      "#{code_management}::git_private_key: it is not a regular file."], 'peadm/invalid-key-file')
+      end
+
+      # A key pasted into the setting by mistake must not be printed.
+      {
+        'a key pasted into the setting' => "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIMEjSECRET\n-----END EC PRIVATE KEY-----\n",
+        'a relative path' => 'SECRET.rsa',
+        "a path with a '..' segment" => '/etc/puppetlabs/../SECRET.rsa',
+        'a path with control characters' => "/etc/puppetlabs/\e[31mSECRET\nx.rsa",
+        'a value that is not text' => { 'x' => 'SECRET' },
+      }.each do |what, value|
+        it "fails, naming the setting but not printing the value, for #{what}" do
+          stub_catalog(cmg: { 'git_repositories' => [{ 'remote' => 'r', 'private-key' => value }] })
+
+          msg = expect_error(["the private key file named by #{code_management}::git_repositories[0] private-key, which is not an absolute path " \
+                              "with no '..' segment or control character (its value is not printed)."], 'peadm/invalid-key-file')
+          expect(msg).not_to include('SECRET')
+        end
+      end
+
+      it "checks the PE Master group's deploy key too, by the profile's name" do
+        not_a_key = File.join(dir, 'not-a-key').tap { |path| File.write(path, "SECRET\n", perm: 0o600) }
+        stub_groups(pe_master(classes: profile('r10k_private_key' => not_a_key)))
+        stub_catalog
+
+        expect_error(["the private key file #{not_a_key} named by #{profile_name}::r10k_private_key in the PE Master node group 'PE Master' (no id): " \
+                      'its first line is not'], 'peadm/invalid-key-file')
+      end
+    end
+
+    describe 'errors' do
+      it 'fails when no catalog is cached for this node, saying to run Puppet' do
+        allow(File).to receive(:read).with(catalog_path).and_raise(Errno::ENOENT, catalog_path)
+
+        expect_error(["The catalog that this node's agent cached, #{catalog_path}, does not exist. Run Puppet on primary.example.com, then try again."],
+                     'peadm/catalog-missing')
+      end
+
+      it 'fails when the cached catalog has no profile class' do
+        stub_catalog(profile_class: false)
+
+        expect_error(["#{catalog_path}, has no puppet_enterprise::profile::master class."], 'peadm/catalog-missing')
+      end
+
+      it 'fails when the cached catalog is for another node' do
+        stub_catalog(name: 'other.example.com')
+
+        expect_error(["The catalog cached at #{catalog_path} is not for primary.example.com."], 'peadm/catalog-unreadable')
+      end
+
+      it 'fails, without its content, when the cached catalog is not JSON' do
+        allow(File).to receive(:read).with(catalog_path).and_return('{"resources": [git@SECRET')
+
+        msg = expect_error(["The catalog cached at #{catalog_path} is not JSON."], 'peadm/catalog-unreadable')
+        expect(msg).not_to include('SECRET')
+      end
+
+      [{ 'name' => 'primary.example.com' }, ['SECRET'], { 'name' => 'primary.example.com', 'resources' => ['SECRET'] }].each do |catalog|
+        it "fails, without its content, when the cached catalog is not a catalog (#{catalog.class})" do
+          allow(File).to receive(:read).with(catalog_path).and_return(catalog.to_json)
+
+          msg = expect_error(["The catalog cached at #{catalog_path} is not a Puppet catalog"], 'peadm/catalog-unreadable')
+          expect(msg).not_to include('SECRET')
+        end
+      end
+
+      it 'fails, naming the error, when the cached catalog cannot be read' do
+        allow(File).to receive(:read).with(catalog_path).and_raise(Errno::EACCES, catalog_path)
+
+        expect_error(["Could not read the catalog cached at #{catalog_path}: Permission denied."], 'peadm/catalog-unreadable')
+      end
+
+      # A forced error, so the check does not depend on which Ruby errors quote values.
+      it 'reports an unexpected error while reading the catalog as one from the catalog, without its message' do
+        stub_catalog
+        allow(task).to receive(:from_catalog).and_raise(ArgumentError, 'https://user:SECRET@git.example.com/control.git')
+
+        msg = expect_error(["Unexpected error reading the Code Manager settings from #{catalog_path}: ArgumentError at "], 'peadm/catalog-unreadable')
+        expect(msg).not_to include('SECRET')
+      end
+
+      it 'reports an unexpected error while checking the files as one from the files' do
+        stub_catalog
+        allow(task).to receive(:file_refs).and_raise(ArgumentError, 'SECRET')
+
+        msg = expect_error(['Unexpected error reading the Code Manager settings from the files the settings name: ArgumentError at '], 'peadm/invalid-key-file')
+        expect(msg).not_to include('SECRET')
+      end
+    end
   end
 end
