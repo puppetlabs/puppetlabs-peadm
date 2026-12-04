@@ -7,7 +7,9 @@
 #   An absolute path to an existing directory on the target. The plan creates a
 #   new `pe-backup-<timestamp>` folder inside it, which fails if that folder
 #   already exists. On a database-backed CA the pe-postgres user must be able
-#   to traverse this directory and its parents.
+#   to traverse this directory and its parents; the plan checks this first and
+#   fails, without creating anything, if it can't (for example in a home
+#   directory). If the backup fails, the plan removes the folder it created.
 #
 # @return [Hash] The path of the archive on the target, under `path`.
 plan peadm::backup_ca(
@@ -19,38 +21,84 @@ plan peadm::backup_ca(
   $timestamp = Timestamp.new().strftime('%Y-%m-%dT%H%M%SZ')
   $backup_directory = "${output_directory}/pe-backup-${timestamp}"
 
+  # Read-only checks first, so a bad output_directory changes nothing.
+  $ca_backend = run_plan('peadm::util::ca_backend', target => $target)
+
+  # With a database-backed CA, puppet-backup stages the pe-ca dump as the
+  # pe-postgres user inside the backup folder, so pe-postgres must be able to
+  # traverse output_directory and its parents. A home directory (0750 on
+  # Ubuntu 21.04 and later, 0700 on RHEL-family systems) can't be traversed,
+  # and puppet-backup would only fail after the folder exists and the CA is
+  # exported. Check it here instead. `test -x` needs search permission on
+  # every component of the path. pe-postgres has no login shell, hence
+  # `-s /bin/sh`. A missing output_directory is left to the mkdir below, which
+  # fails as before.
+  # (PE-49202)
+  if $ca_backend == 'database' {
+    $traverse = shellquote("test -x ${shellquote($output_directory)}")
+    $access = run_command(@("CMD"/L), $target).first['stdout'].strip
+      if [ ! -d ${shellquote($output_directory)} ]; then echo missing; \
+      elif su -s /bin/sh pe-postgres -c ${traverse}; then echo ok; else echo denied; fi
+      | CMD
+    case $access {
+      'ok', 'missing': {}
+      'denied': {
+        fail_plan(
+          "The pe-postgres user cannot traverse ${output_directory} (or one of its parents) on ${target}, or the check run as pe-postgres failed. On a database-backed CA, puppet-backup writes part of the backup as pe-postgres, so choose an output_directory it can reach, such as /tmp or a root-owned directory with mode 0711 (not a home directory).", # lint:ignore:140chars
+          'peadm/backup-directory-not-traversable',
+        )
+      }
+      default: {
+        fail_plan(
+          "Could not check whether pe-postgres can traverse ${output_directory} on ${target}: the check printed '${access}'",
+          'peadm/backup-directory-check-failed',
+        )
+      }
+    }
+  }
+
   # Create the backup folder. With a database-backed CA, puppet-backup stages
   # the pe-ca dump as the pe-postgres user, which cannot enter a root-only
   # (0700) folder, so the folder is 0711, the same mode peadm::backup uses.
   # mkdir without -p fails if the folder already exists, so a folder planted at
   # this predictable path is never reused. It also fails if output_directory
-  # does not exist. This runs before the CA export, so a bad output_directory
+  # does not exist. Nothing has been exported yet, so a bad output_directory
   # changes nothing. (PE-48629)
   run_command("mkdir -m 0711 ${shellquote($backup_directory)}", $target)
 
-  # With a database-backed CA (bootstrap.cfg loads database-storage-service,
-  # e.g. PE 2025.12.2, 2026.0.1 and 2026.0.2), the CA files on disk ($cadir:
-  # signed certificates, serial) only advance when the CA is exported. The
-  # certs scope archives those files; from PE 2025.12.1 and 2026.0.1
-  # (PE-47577) it also adds a dump of the pe-ca database. Without an export
-  # first, the archived files miss certificates signed since the last export
-  # and hold a stale serial. Export first so the archived CA files match the
-  # pe-ca database (and its dump, where the archive has one), as peadm::backup
-  # does when it backs up `ca` without `config` (e.g. migration backups).
-  # (PE-48629)
-  $ca_backend = run_plan('peadm::util::ca_backend', target => $target)
-  if $ca_backend == 'database' {
-    out::message('# Exporting CA database to disk before backing up certs')
-    run_command('/opt/puppetlabs/bin/puppetserver ca storage --export', $target)
-  }
+  # The plan created that folder (no -p), so if the export or the backup fails
+  # it removes it, then fails with the original error. (PE-49202)
+  $outcome = catch_errors() || {
+    # With a database-backed CA (bootstrap.cfg loads database-storage-service,
+    # e.g. PE 2025.12.2, 2026.0.1 and 2026.0.2), the CA files on disk ($cadir:
+    # signed certificates, serial) only advance when the CA is exported. The
+    # certs scope archives those files; from PE 2025.12.1 and 2026.0.1
+    # (PE-47577) it also adds a dump of the pe-ca database. Without an export
+    # first, the archived files miss certificates signed since the last export
+    # and hold a stale serial. Export first so the archived CA files match the
+    # pe-ca database (and its dump, where the archive has one), as peadm::backup
+    # does when it backs up `ca` without `config` (e.g. migration backups).
+    # (PE-48629)
+    if $ca_backend == 'database' {
+      out::message('# Exporting CA database to disk before backing up certs')
+      run_command('/opt/puppetlabs/bin/puppetserver ca storage --export', $target)
+    }
 
-  # The archive holds the CA private key. puppet-backup creates it with the
-  # process umask, and the folder is traversable (0711) with a fixed archive
-  # name, so umask 0077 keeps the archive readable by root only. (PE-48629)
-  out::message('# Backing up ca and ssl certificates')
-  run_command(@("CMD"), $target)
-    umask 0077 && /opt/puppetlabs/bin/puppet-backup create --dir=${shellquote($backup_directory)} --name=ca_backup.tgz --scope=certs
-    | CMD
+    # The archive holds the CA private key. puppet-backup creates it with the
+    # process umask, and the folder is traversable (0711) with a fixed archive
+    # name, so umask 0077 keeps the archive readable by root only. (PE-48629)
+    out::message('# Backing up ca and ssl certificates')
+    run_command(@("CMD"), $target)
+      umask 0077 && /opt/puppetlabs/bin/puppet-backup create --dir=${shellquote($backup_directory)} --name=ca_backup.tgz --scope=certs
+      | CMD
+  }
+  if $outcome =~ Error {
+    $removed = run_command("rm -rf ${shellquote($backup_directory)}", $target, '_catch_errors' => true)
+    unless $removed.ok {
+      out::message("Warning: could not remove ${backup_directory} on ${target} (${removed.first.error.message}); remove it by hand")
+    }
+    fail_plan($outcome)
+  }
   # lint:endignore
   return({ 'path' => "${backup_directory}/ca_backup.tgz" })
 }
