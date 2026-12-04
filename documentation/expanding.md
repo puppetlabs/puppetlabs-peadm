@@ -42,6 +42,8 @@ PEADM creates availability groups to logically group failure domains within a Pu
 
 The initial Primary will be assigned availability group **A** and the initial Replica is assigned **B**. The availability group assignments stay with the server and importantly not with the role of the server. If you choose to promote the Replica Puppet server assigned to **B** to a Primary than availability group **B** is now simply the group containing the Primary Puppet server. When adding a Replica Puppet server you do not need to know the availability group of the Primary it is being paired with, the `peadm::add_replica` plan will determine the appropriate group by looking up to which group the Primary Puppet server is assigned.
 
+`peadm::add_replica` also copies the Code Manager deploy key (the `r10k_private_key` of the PE Master node group), if the Primary has one, from the Primary to the new Replica, so that the Replica has the key if it is promoted; without it, Code Manager deploys over SSH may fail there. See [Add Replica](add_replica.md#the-code-manager-deploy-key).
+
 ### Adding a Replica to Standard and Large deployments
 
     bolt plan run peadm::add_replica primary_host=<primary-server-fqdn> replica_host=<new-replica-server-fqdn>
