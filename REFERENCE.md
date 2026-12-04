@@ -48,6 +48,7 @@ primary_host vs replica_host) the node was passed as.
 * [`peadm::pe_db_names`](#peadm--pe_db_names)
 * [`peadm::pe_version_known`](#peadm--pe_version_known): Whether a PE version string can be used to decide which databases exist
 * [`peadm::plan_step`](#peadm--plan_step)
+* [`peadm::private_download_dir`](#peadm--private_download_dir): Makes a directory under the Bolt project's downloads directory that only the user running Bolt can enter.
 * [`peadm::recovery_opts_all`](#peadm--recovery_opts_all)
 * [`peadm::recovery_opts_default`](#peadm--recovery_opts_default)
 * [`peadm::sanitize_log_text`](#peadm--sanitize_log_text): Makes arbitrary external text safe to interpolate into a single log line.
@@ -1100,6 +1101,26 @@ Data type: `String`
 Data type: `Callable`
 
 
+
+### <a name="peadm--private_download_dir"></a>`peadm::private_download_dir`
+
+Type: Ruby 4.x API
+
+Makes a directory under the Bolt project's downloads directory that only the user running Bolt can enter.
+
+#### `peadm::private_download_dir(Pattern[/\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z/] $destination)`
+
+The peadm::private_download_dir function.
+
+Returns: `Variant[Undef, String[1]]` Nothing when the directory is ready, or why it could not be made
+private. The text names the path, which is no secret.
+
+##### `destination`
+
+Data type: `Pattern[/\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z/]`
+
+The destination directory given to download_file: one
+plain directory name, so only a directory under downloads/ is touched.
 
 ### <a name="peadm--recovery_opts_all"></a>`peadm::recovery_opts_all`
 
