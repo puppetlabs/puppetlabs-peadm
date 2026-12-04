@@ -22,7 +22,10 @@ function peadm::assert_supported_pe_version (
 
   $oldest = '2019.7'
   $newest = '2026.0'
-  $supported = ($version =~ SemVerRange(">= ${oldest} <= ${newest}"))
+  # A semver range never matches a pre-release version (e.g. an RC build such
+  # as 2023.8.14-rc2-6-gdb7ea47), so compare only the X.Y.Z portion.
+  $release_version = regsubst($version, '-.*$', '')
+  $supported = ($release_version =~ SemVerRange(">= ${oldest} <= ${newest}"))
 
   if $permit_unsafe_versions {
 # lint:ignore:strict_indent
