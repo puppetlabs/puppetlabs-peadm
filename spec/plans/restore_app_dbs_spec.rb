@@ -450,6 +450,51 @@ describe 'peadm::restore' do
       expect(keys).to be < first_restore
     end
 
+    # PE-47664: these services load their secret key only when they start. One left running
+    # through the restore keeps the key it had before, and cannot read the restored data.
+    # The stop of all three runs as one command; workflow-service is just the marker used to find it.
+    def app_services_stop?(command)
+      command.include?('systemctl stop pe-workflow-service.service')
+    end
+
+    it 'stops the services that use these keys before their keys and databases are restored' do
+      expect(run_plan('peadm::restore', migration_params)).to be_ok
+      stop = call_log.index { |c| app_services_stop?(c) }
+      expect(stop).not_to be_nil
+      ['infra-assistant', 'patching-service', 'workflow-service'].each do |svc|
+        # older PE versions lack some of these services, so only installed units are stopped
+        expect(call_log[stop]).to include("if systemctl cat pe-#{svc}.service >/dev/null 2>&1; then echo 'Stopping pe-#{svc}'; systemctl stop pe-#{svc}.service;")
+      end
+      expect(stop).to be > call_log.index { |c| c.include?('systemctl stop pe-console-services') }
+      expect(stop).to be < call_log.index { |c| c.include?("#{recovery_dir}/workflow/secrets") }
+      expect(stop).to be < call_log.index { |c| c.include?('pg_restore') }
+      # stopped before the configure run, so none is running when its keys are replaced
+      expect(stop).to be < call_log.index { |c| c.include?('puppet-infrastructure configure --no-recover') }
+    end
+
+    context 'when one of the services fails to stop' do
+      it 'fails the plan before any key or database is restored' do
+        allow_any_command.return do |targets:, command:, **|
+          call_log << command
+          if app_services_stop?(command)
+            Bolt::ResultSet.new(targets.map do |target|
+              Bolt::Result.new(target, value: { '_error' => { 'kind' => 'puppetlabs.tasks/command-error', 'msg' => 'The command failed with exit code 5', 'details' => {} } })
+            end)
+          else
+            Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'stdout' => '' }) })
+          end
+        end
+        result = run_plan('peadm::restore', migration_params)
+        expect(result).not_to be_ok
+        # the plan fails on the stop command itself, not on something earlier
+        expect(result.value.msg).to include('systemctl stop pe-workflow-service.service')
+        expect(result.value.msg).to include('failed on 1 target')
+        expect(call_log.any? { |c| app_services_stop?(c) }).to be true
+        expect(call_log.none? { |c| c.include?("#{recovery_dir}/workflow/secrets") }).to be true
+        expect(call_log.none? { |c| c.include?('pg_restore') }).to be true
+      end
+    end
+
     it 'restores the keys of only the selected app databases for a custom restore' do
       only_workflow = { 'activity' => false, 'ca' => false, 'classifier' => false, 'code' => false, 'config' => false,
                         'orchestrator' => false, 'puppetdb' => false, 'rbac' => false, 'code-manager' => false, 'hac' => false,
@@ -513,6 +558,15 @@ describe 'peadm::restore' do
       params = { 'targets' => 'primary', 'input_file' => '/input/file.tar.gz', 'restore_type' => 'recovery' }
       expect(run_plan('peadm::restore', params)).to be_ok
       expect(restored_databases).to eq(['pe-puppetdb'])
+    end
+
+    # PE-47664: a recovery restore also puts back the keys of these services
+    it 'stops the services that use the app database keys before the recovery keys are restored' do
+      params = { 'targets' => 'primary', 'input_file' => '/input/file.tar.gz', 'restore_type' => 'recovery' }
+      expect(run_plan('peadm::restore', params)).to be_ok
+      stop = call_log.index { |c| c.include?('systemctl stop pe-workflow-service.service') }
+      expect(stop).not_to be_nil
+      expect(stop).to be < call_log.index { |c| c.include?("#{recovery_dir}/recovery/secrets/") }
     end
   end
 end

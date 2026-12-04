@@ -427,6 +427,27 @@ plan peadm::restore (
                    pe-orchestration-services puppet pe-puppetdb
     | CMD
 
+  # infra-assistant, patching-service and workflow-service load their secret key
+  # only when they start. A service left running while its keys are replaced below
+  # would keep using a key that is no longer on disk: it would encrypt new data
+  # with that key and, after a custom or migration restore of its database, could
+  # not read the restored data. Stop the installed ones for every restore type.
+  # They are started again, if enabled, so they load whatever keys are on disk by
+  # then: by `puppet-infrastructure configure --no-recover` below when the node's
+  # local configuration (conf.d/nodes/<certname>.conf) already enables them, and
+  # otherwise (for example on a new primary in a migration) by the final Puppet run.
+  # A unit that fails to stop fails the plan before any key is replaced.
+  out::message('# Stopping the infra-assistant, patching and workflow services')
+  $stop_app_db_services = peadm::app_db_secret_services().values.map |$svc| {
+    [
+      "if systemctl cat pe-${svc}.service >/dev/null 2>&1",
+      "then echo 'Stopping pe-${svc}'; systemctl stop pe-${svc}.service",
+      "else echo 'pe-${svc} is not installed, so it is not stopped'",
+      'fi',
+    ].join('; ')
+  }
+  run_command($stop_app_db_services.join(' && '), $primary_target)
+
   # Restore secrets/keys.json if it exists
   out::message('# Restoring ldap secret key if it exists')
   run_command(@("CMD"/L), $primary_target)
@@ -650,7 +671,9 @@ plan peadm::restore (
   # puppetdb startup, etc. all take real time beyond "systemd reports
   # started"). Without this wait, a caller that proceeds immediately (e.g.
   # peadm::migrate's add_replica/provision_replica call) can hit every PE
-  # service reporting "not running".
+  # service reporting "not running". (The infra-assistant, patching and
+  # workflow services stopped with them are started again, if enabled, by the
+  # `puppet-infrastructure configure` run above or by that puppet_runonce.)
   peadm::wait_until_service_ready('all', $primary_target)
 
   # The certs-scope restore re-issues this primary's certificate through the
