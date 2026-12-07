@@ -30,7 +30,7 @@ describe 'peadm::backup_ca' do
         else
           stdout = if command.include?('database-storage-service')
                      "#{backend}\n"
-                   elsif command.include?('su -s /bin/sh pe-postgres')
+                   elsif command.include?('runuser -u pe-postgres -- test -x')
                      "#{access}\n"
                    else
                      ''
@@ -44,7 +44,7 @@ describe 'peadm::backup_ca' do
   end
 
   def traversal_check?(command)
-    command.include?('su -s /bin/sh pe-postgres')
+    command.include?('runuser -u pe-postgres -- test -x')
   end
 
   # puppet-backup stages part of a certs backup as pe-postgres, which cannot
@@ -55,6 +55,16 @@ describe 'peadm::backup_ca' do
     expect(result).to be_ok
     expect(call_log).to include(make_dir, certs_backup)
     expect(call_log.index(make_dir)).to be < call_log.index(certs_backup)
+  end
+
+  # The cleanup on failure runs rm -rf on the backup folder. That is safe only
+  # because mkdir has no -p, so the folder is always one this run created.
+  # Keep it that way.
+  it 'never creates the backup folder with mkdir -p, which the cleanup relies on' do
+    _, call_log = run_with_ca_backend('database')
+    mkdirs = call_log.select { |c| c.start_with?('mkdir') }
+    expect(mkdirs).to eq([make_dir])
+    expect(mkdirs.first.split).not_to include('-p')
   end
 
   it 'shell-quotes a custom output_directory and returns the archive path inside it' do
@@ -151,7 +161,7 @@ describe 'peadm::backup_ca' do
       expect(result).to be_ok
       check = call_log.index { |c| traversal_check?(c) }
       expect(check).not_to be_nil
-      expect(call_log[check]).to include(%(su -s /bin/sh pe-postgres -c "test -x /tmp"))
+      expect(call_log[check]).to include(%(runuser -u pe-postgres -- test -x /tmp;))
       expect(check).to be < call_log.index(make_dir)
     end
 
@@ -182,13 +192,33 @@ describe 'peadm::backup_ca' do
       expect(call_log).to include(make_dir, ca_export, certs_backup)
     end
 
+    # runuser, not su: a host that restricts su must not be reported as a
+    # directory pe-postgres can't reach. If nothing at all can run as
+    # pe-postgres, warn and carry on; a failed backup removes its folder.
+    it 'checks that a command can run as pe-postgres before it tests the directory' do
+      _, call_log = run_with_ca_backend('database')
+      check = call_log.find { |c| traversal_check?(c) }
+      expect(check).not_to include('su -s')
+      expect(check.index('runuser -u pe-postgres -- true')).to be < check.index('runuser -u pe-postgres -- test -x')
+      expect(check).to include('then echo cannot-run;')
+    end
+
+    it 'warns and carries on when no command can run as pe-postgres' do
+      # expect_out_message matches the exact text only.
+      expect_out_message.with_params('Warning: could not run a command as pe-postgres on myserver.example.com, so did not check that it can ' \
+                                     'traverse /tmp. If puppet-backup cannot write there as pe-postgres, the backup fails and its folder is removed.')
+      result, call_log = run_with_ca_backend('database', access: 'cannot-run')
+      expect(result).to be_ok
+      expect(call_log).to include(make_dir, ca_export, certs_backup)
+    end
+
     it 'shell-quotes output_directory inside the check' do
       custom = '/backups/my dir'
       result, call_log = run_with_ca_backend('database', params.merge('output_directory' => custom))
       expect(result).to be_ok
       check = call_log.find { |c| traversal_check?(c) }
       expect(check).to include(%(if [ ! -d "#{custom}" ]))
-      expect(check).to include(%(su -s /bin/sh pe-postgres -c 'test -x "#{custom}"'))
+      expect(check).to include(%(runuser -u pe-postgres -- test -x "#{custom}";))
     end
 
     it 'fails closed when the check prints something unexpected' do
