@@ -842,8 +842,14 @@ describe GetCodeManagerConfig do
 
     before(:each) do
       # The files are not on this machine; 'checking the files' tests the check.
-      allow(task).to receive(:file_problem).and_return(nil)
       stub_groups(pe_master)
+      # Ten minutes after the catalog was cached (see stub_catalog), with the
+      # agent's default run interval and environment, no SSH host keys file and
+      # nothing in Puppet Server's conf.d. The examples that test these change
+      # them.
+      allow(task).to receive_messages(file_problem: nil, now: Time.utc(2026, 12, 4, 5, 40, 0), read_known_hosts: nil, confd_files: {})
+      allow(task).to receive(:agent_setting).with(:runinterval).and_return(1800)
+      allow(task).to receive(:agent_setting).with(:environment).and_return('production')
     end
 
     it 'carries settings set outside the PE Master group, keyed by class, and names the files they use' do
@@ -867,7 +873,9 @@ describe GetCodeManagerConfig do
         },
         'not_carried' => [],
         'secrets' => [],
-        'catalog' => "#{catalog_path}, cached 2026-12-04T05:30:00Z, compiled in the environment 'production'",
+        'secret_entries' => {},
+        'known_hosts_file' => { 'entries' => [], 'hashed' => 0 },
+        'catalog' => "#{catalog_path}, cached 2026-12-04T05:30:00Z (10 minutes ago), compiled in the environment 'production'",
       )
     end
 
@@ -1000,7 +1008,9 @@ describe GetCodeManagerConfig do
         '_sensitive' => { 'settings' => carried.merge('r10k_remote' => remote), 'catalog_settings' => {}, 'key_files' => {} },
         'not_carried' => [],
         'secrets' => [],
-        'catalog' => "#{catalog_path}, cached 2026-12-04T05:30:00Z, compiled in the environment 'production'",
+        'secret_entries' => {},
+        'known_hosts_file' => { 'entries' => [], 'hashed' => 0 },
+        'catalog' => "#{catalog_path}, cached 2026-12-04T05:30:00Z (10 minutes ago), compiled in the environment 'production'",
       )
     end
 
@@ -1209,14 +1219,16 @@ describe GetCodeManagerConfig do
         expect(result['_sensitive']['catalog_settings']).to eq("#{code_manager}::sources" => named, "#{code_management}::git_repositories" => repositories)
       end
 
-      it 'still names the files of a setting that holds a secret, so that they are copied' do
+      it 'still names the files of a setting left out whole, so that they are copied' do
         repositories = [
           { 'remote' => 'https://a.example.com/a.git', 'password' => 'SECRET' },
-          { 'remote' => 'git@b.example.com:b.git', 'private-key' => '/keys/b.rsa' },
+          { 'remote' => 'git@b.example.com:b.git', 'private-key' => '/keys/b.rsa', 'passphrase' => 'SECRET' },
         ]
         stub_catalog(cmg: { 'git_repositories' => repositories })
 
-        expect(result['_sensitive']['key_files']).to eq("#{code_management}::git_repositories" => ['/keys/b.rsa'])
+        output = result
+        expect(output['secrets']).to eq(["#{code_management}::git_repositories"])
+        expect(output['_sensitive']['key_files']).to eq("#{code_management}::git_repositories" => ['/keys/b.rsa'])
       end
 
       it "names a secret in the PE Master group's configuration data once, as a secret" do
@@ -1225,6 +1237,458 @@ describe GetCodeManagerConfig do
 
         expect(result['not_carried']).to eq([])
         expect(result['secrets']).to eq(["#{code_management}::forge_authorization_token"])
+      end
+    end
+
+    # A secret in one entry leaves out that entry only.
+    describe 'a secret in one entry of sources or git_repositories' do
+      it 'carries the sources that hold no secret, and names the others' do
+        stub_catalog(cm: { 'sources' => sources.merge('private' => { 'remote' => 'https://ghp_SECRET@git.example.com/private.git' }) })
+
+        output, = run_task
+
+        parsed = JSON.parse(output.first)
+        expect(parsed['_sensitive']['catalog_settings']).to eq("#{code_manager}::sources" => sources)
+        expect(parsed['secret_entries']).to eq("#{code_manager}::sources" => ['private'])
+        expect(parsed['secrets']).to eq([])
+        expect(parsed['not_carried']).to eq([])
+        expect(output.first).not_to include('SECRET')
+      end
+
+      it 'carries the git_repositories entries that hold no secret, names the others by position, and still names their files' do
+        repositories = [
+          { 'remote' => 'git@a.example.com:a.git', 'private-key' => '/keys/a.rsa' },
+          { 'remote' => 'https://b.example.com/b.git', 'password' => 'SECRET', 'private-key' => '/keys/b.rsa' },
+          { 'remote' => 'git@c.example.com:c.git' },
+        ]
+        stub_catalog(cmg: { 'git_repositories' => repositories })
+
+        output, = run_task
+
+        parsed = JSON.parse(output.first)
+        expect(parsed['_sensitive']['catalog_settings']).to eq("#{code_management}::git_repositories" => [repositories[0], repositories[2]])
+        expect(parsed['secret_entries']).to eq("#{code_management}::git_repositories" => ['[1]'])
+        expect(parsed['_sensitive']['key_files']).to eq("#{code_management}::git_repositories" => ['/keys/a.rsa', '/keys/b.rsa'])
+        expect(output.first).not_to include('SECRET')
+      end
+
+      it 'names the whole setting when every entry holds a secret' do
+        stub_catalog(cm: { 'sources' => { 'a' => { 'remote' => 'https://ghp_SECRET@x.example.com/a.git' },
+                                          'b' => { 'remote' => 'https://u:SECRET@x.example.com/b.git' } } })
+
+        output = result
+        expect(output['secrets']).to eq(["#{code_manager}::sources"])
+        expect(output['secret_entries']).to eq({})
+        expect(output['_sensitive']['catalog_settings']).to eq({})
+      end
+
+      it 'keeps the deprecated git_settings whole' do
+        git_settings = { 'repositories' => [{ 'remote' => 'git@a.example.com:a.git' }, { 'remote' => 'https://b.example.com/b.git', 'password' => 'SECRET' }] }
+        stub_catalog(cm: { 'git_settings' => git_settings })
+
+        output = result
+        expect(output['secrets']).to eq(["#{code_manager}::git_settings"])
+        expect(output['secret_entries']).to eq({})
+      end
+
+      # Only a plain name (letters, digits, _, . and -, up to 29) is printed.
+      it 'gives a source by its position when its name is not a plain name' do
+        secret = { 'remote' => 'https://ghp_SECRET@git.example.com/p.git' }
+        stub_catalog(cm: { 'sources' => sources.merge("pri\e[2Jvate" => secret, '[0]' => secret, 'a, b' => secret, 'team-a_1.x' => secret) })
+
+        expect(result['secret_entries']).to eq("#{code_manager}::sources" => ['[2]', '[3]', '[4]', 'team-a_1.x'])
+      end
+
+      it 'gives a source by its position when its name is a short URL with a credential' do
+        stub_catalog(cm: { 'sources' => sources.merge('https://u:SECRET@g.example/r' => { 'remote' => 'git@g.example:r.git' }) })
+
+        output, = run_task
+
+        expect(JSON.parse(output.first)['secret_entries']).to eq("#{code_manager}::sources" => ['[2]'])
+        expect(output.first).not_to include('SECRET')
+      end
+
+      # A name is printed, so one that could be a credential, or is empty, is
+      # given by its position instead, counting from 0.
+      it 'gives a source by its position when its name looks like a credential or is empty' do
+        stub_catalog(cm: { 'sources' => sources.merge(
+          'https://x-access-token:SECRET@github.com/o/r.git' => { 'remote' => 'https://x-access-token:SECRET@github.com/o/r.git' },
+          '' => { 'remote' => 'https://ghp_SECRET@git.example.com/e.git' },
+        ) })
+
+        output, = run_task
+
+        expect(JSON.parse(output.first)['secret_entries']).to eq("#{code_manager}::sources" => ['[2]', '[3]'])
+        expect(output.first).not_to include('SECRET')
+      end
+
+      it 'leaves out a source whose name holds a credential, naming it by its position' do
+        stub_catalog(cm: { 'sources' => sources.merge('https://x-access-token:SECRET@github.com/o/r.git' => { 'remote' => 'git@github.com:o/r.git' }) })
+
+        output, = run_task
+
+        parsed = JSON.parse(output.first)
+        expect(parsed['_sensitive']['catalog_settings']).to eq("#{code_manager}::sources" => sources)
+        expect(parsed['secret_entries']).to eq("#{code_manager}::sources" => ['[2]'])
+        expect(output.first).not_to include('SECRET')
+      end
+
+      it 'gives a source by its position when its name looks like a token' do
+        stub_catalog(cm: { 'sources' => sources.merge('ghp_SECRET0123456789' => { 'remote' => 'https://ghp_SECRET@git.example.com/p.git' }) })
+
+        expect(result['secret_entries']).to eq("#{code_manager}::sources" => ['[2]'])
+      end
+
+      it 'leaves out the whole setting when the catalog marks it Sensitive, even if only some entries hold a secret' do
+        stub_catalog(cm: { 'sources' => sources.merge('private' => { 'remote' => 'https://ghp_SECRET@git.example.com/p.git' }) },
+                     sensitive: { cm: ['sources'] })
+
+        output = result
+        expect(output['secrets']).to eq(["#{code_manager}::sources"])
+        expect(output['secret_entries']).to eq({})
+        expect(output['_sensitive']['catalog_settings']).to eq({})
+      end
+
+      it 'leaves out the whole setting when its value is a Sensitive one' do
+        stub_catalog(cm: { 'sources' => { '__ptype' => 'Sensitive', '__pvalue' => 'SECRET' } })
+
+        output = result
+        expect(output['secrets']).to eq(["#{code_manager}::sources"])
+        expect(output['_sensitive']['catalog_settings']).to eq({})
+      end
+    end
+
+    # The migration backup leaves out Puppet Server's configuration, so this
+    # file, which r10k reads host keys from, is not carried. PE writes
+    # r10k_known_hosts into it; peadm::migrate warns about the other entries.
+    describe 'the SSH host keys file' do
+      it "lists each entry's host names and key type, never its key, and counts hashed entries" do
+        allow(task).to receive(:read_known_hosts).and_return(<<~HOSTS)
+          # A comment
+
+          github.com,140.82.112.3 ssh-ed25519 AAAAC3NzaKEY1
+          @cert-authority *.example.com ssh-rsa AAAAB3NzaKEY2
+          @revoked old.example.com ssh-rsa AAAAB3NzaKEY3
+          |1|c2FsdA==|aGFzaA== ssh-rsa AAAAB3NzaKEY4
+          [git.example.com]:2222 ecdsa-sha2-nistp256 AAAAE2VjZKEY5
+          incomplete.example.com ssh-rsa
+        HOSTS
+        stub_catalog
+
+        output, = run_task
+
+        expect(JSON.parse(output.first)['known_hosts_file']).to eq(
+          'entries' => [
+            { 'hosts' => ['github.com', '140.82.112.3'], 'type' => 'ssh-ed25519' },
+            { 'hosts' => ['*.example.com'], 'type' => '@cert-authority ssh-rsa' },
+            { 'hosts' => ['[git.example.com]:2222'], 'type' => 'ecdsa-sha2-nistp256' },
+          ],
+          'hashed' => 1,
+        )
+        expect(output.first).not_to include('KEY')
+      end
+
+      it 'shows host names and key types as text only, whatever the bytes' do
+        allow(task).to receive(:read_known_hosts).and_return("caf\xE9.example.com,git\e[2J.example.com ssh\e[2J-rsa AAAAB3Nza\n".b)
+        stub_catalog
+
+        expect(result['known_hosts_file']['entries']).to eq([{ 'hosts' => ['caf?.example.com', 'git [2J.example.com'], 'type' => 'ssh [2J-rsa' }])
+      end
+
+      it 'leaves out empty host names, and entries with none' do
+        allow(task).to receive(:read_known_hosts).and_return(",github.com,,140.82.112.3 ssh-rsa AAAAB3Nza\n, ssh-rsa AAAAB3Nza\n")
+        stub_catalog
+
+        expect(result['known_hosts_file']['entries']).to eq([{ 'hosts' => ['github.com', '140.82.112.3'], 'type' => 'ssh-rsa' }])
+      end
+
+      describe 'reading it' do
+        let(:dir) { Dir.mktmpdir('pe49231-known-hosts') }
+        let(:path) { File.join(dir, 'known_hosts') }
+
+        before(:each) do
+          allow(task).to receive(:read_known_hosts).and_call_original
+          stub_const("#{described_class}::KNOWN_HOSTS_FILE", path)
+        end
+        after(:each) { FileUtils.rm_rf(dir) }
+
+        it 'reads the file' do
+          File.write(path, "github.com ssh-ed25519 AAAAC3Nza\n")
+
+          expect(task.send(:read_known_hosts)).to eq("github.com ssh-ed25519 AAAAC3Nza\n")
+        end
+
+        it 'reads nothing, and says nothing, when there is no file' do
+          expect(task.send(:read_known_hosts)).to be_nil
+          expect(task.send(:warnings)).to eq([])
+        end
+
+        it 'reads nothing, and says so, when the file is too large to check' do
+          stub_const("#{described_class}::MAX_SCAN_SIZE", 10)
+          File.write(path, "github.com ssh-ed25519 AAAAC3Nza\n")
+
+          expect(task.send(:read_known_hosts)).to be_nil
+          expect(task.send(:warnings)).to eq(["#{path} on primary.example.com is larger than 10 bytes, so its SSH host keys were not checked. " \
+                                              'Check it yourself: the migration does not carry it.'])
+        end
+
+        it 'reads an empty file' do
+          File.write(path, '')
+
+          expect(task.send(:read_known_hosts)).to eq('')
+        end
+
+        it 'reads nothing, and says so, when it is not a regular file' do
+          Dir.mkdir(path)
+
+          expect(task.send(:read_known_hosts)).to be_nil
+          expect(task.send(:warnings)).to eq(["#{path} on primary.example.com is not a regular file, so its SSH host keys were not checked. " \
+                                              'Check it yourself: the migration does not carry it.'])
+        end
+
+        # The file is in pe-puppet's home directory; it is read as root.
+        it 'does not follow a symbolic link, and says why' do
+          File.write(File.join(dir, 'root-only'), "secret-host ssh-rsa AAAAB3Nza\n")
+          File.symlink(File.join(dir, 'root-only'), path)
+
+          expect(task.send(:read_known_hosts)).to be_nil
+          expect(task.send(:warnings)).to eq(["#{path} on primary.example.com is a symbolic link, which is not followed, so its SSH host keys " \
+                                              'were not checked. Check it yourself: the migration does not carry it.'])
+        end
+
+        it 'does not wait on a FIFO' do
+          File.mkfifo(path)
+
+          expect(Timeout.timeout(5) { task.send(:read_known_hosts) }).to be_nil
+          expect(task.send(:warnings)).to eq(["#{path} on primary.example.com is not a regular file, so its SSH host keys were not checked. " \
+                                              'Check it yourself: the migration does not carry it.'])
+        end
+
+        it 'measures the size limit in bytes as read, not as text' do
+          stub_const("#{described_class}::MAX_SCAN_SIZE", 10)
+          # 11 bytes read; as text, the broken characters would be 10.
+          File.binwrite(path, "a ssh-rs\xE3\x81\xE3\x81\n".b)
+
+          expect(task.send(:read_known_hosts)).to be_nil
+          expect(task.send(:warnings)).to eq(["#{path} on primary.example.com is larger than 10 bytes, so its SSH host keys were not checked. " \
+                                              'Check it yourself: the migration does not carry it.'])
+        end
+      end
+    end
+
+    # The migration backup leaves out Puppet Server's configuration, so a
+    # conf.d file that sets Code Manager settings outside PE's own is lost.
+    describe "Code Manager settings in Puppet Server's conf.d" do
+      let(:confd) { '/etc/puppetlabs/puppetserver/conf.d' }
+
+      it "names, by path only, the files other than PE's own that set Code Manager settings" do
+        allow(task).to receive(:confd_files).and_return(
+          "#{confd}/web-routes.conf" => %(web-router-service: {\n    "puppetlabs.code-manager.services/code-manager-service": "/code-manager"\n}\n),
+          "#{confd}/webserver.conf" => %(webserver: {\n    code-manager: {\n        ssl-port: 8170\n    }\n}\n),
+          "#{confd}/zz-code-manager.conf" => %(code-manager: {\n  sources: { control: { remote: "https://SECRET@git.example.com/c.git" } }\n}\n),
+          "#{confd}/zz-extra.conf" => %(# Extra repositories\n"code-manager".sources.extra.remote = "git@git.example.com:extra.git"\n),
+          "#{confd}/zz-object.conf" => %(code-manager {\n  private-key: "/etc/keys/x.rsa"\n}\n),
+          "#{confd}/zz\eodd.conf" => %(code-manager = { sources: {} }\n),
+        )
+        stub_catalog
+
+        output, = run_task
+
+        expect(JSON.parse(output.first)['warnings']).to eq([
+                                                             "These files in #{confd} on primary.example.com set Code Manager settings outside the " \
+                                                             'files PE manages for Code Manager (code-manager.conf and code-manager-database.conf): ' \
+                                                             "#{confd}/zz-code-manager.conf, #{confd}/zz-extra.conf, #{confd}/zz-object.conf, #{confd}/zz odd.conf. " \
+                                                             'The migration does not carry them, and this check does not print the settings in them: copy them ' \
+                                                             'to the new primary, or move their settings into Hiera data or the PE Master node group.',
+                                                           ])
+        expect(output.first).not_to include('SECRET')
+      end
+
+      describe 'reading them' do
+        let(:dir) { Dir.mktmpdir('pe49231-confd') }
+
+        before(:each) do
+          allow(task).to receive(:confd_files).and_call_original
+          stub_const("#{described_class}::PUPPETSERVER_CONFD", dir)
+        end
+        after(:each) { FileUtils.rm_rf(dir) }
+
+        # PE 2026.0 and later also write code-manager-database.conf, with
+        # code-manager.database settings.
+        it "reads the .conf files other than PE's own Code Manager files" do
+          File.write(File.join(dir, 'code-manager.conf'), 'code-manager: {}')
+          File.write(File.join(dir, 'code-manager-database.conf'), "code-manager: {\n    database: {}\n}\n")
+          File.write(File.join(dir, 'zz-cm.conf'), 'code-manager.sources = {}')
+          File.write(File.join(dir, 'notes.txt'), 'code-manager.sources = {}')
+
+          expect(task.send(:confd_files)).to eq(File.join(dir, 'zz-cm.conf') => 'code-manager.sources = {}')
+        end
+
+        it 'reads an empty file, and one that is not UTF-8' do
+          File.write(File.join(dir, 'empty.conf'), '')
+          File.binwrite(File.join(dir, 'latin1.conf'), "# caf\xE9\ncode-manager.sources = {}\n".b)
+
+          expect(task.send(:confd_files)).to eq(File.join(dir, 'empty.conf') => '', File.join(dir, 'latin1.conf') => "# caf?\ncode-manager.sources = {}\n")
+        end
+
+        it 'skips what is not a regular file, and says so' do
+          Dir.mkdir(File.join(dir, 'odd.conf'))
+
+          expect(task.send(:confd_files)).to eq({})
+          expect(task.send(:warnings)).to eq(["#{File.join(dir, 'odd.conf')} on primary.example.com is not a regular file, so it was not checked for Code Manager " \
+                                              'settings. Check it yourself: the migration does not carry it.'])
+        end
+
+        it 'does not follow a symbolic link, and says why' do
+          File.write(File.join(dir, 'target'), 'code-manager.sources = {}')
+          File.symlink(File.join(dir, 'target'), File.join(dir, 'link.conf'))
+
+          expect(task.send(:confd_files)).to eq({})
+          expect(task.send(:warnings)).to eq(["#{File.join(dir, 'link.conf')} on primary.example.com is a symbolic link, which is not followed, " \
+                                              'so it was not checked for Code Manager settings. Check it yourself: the migration does not carry it.'])
+        end
+
+        it 'checks the other files when one cannot be read, and says why' do
+          File.write(File.join(dir, 'a.conf'), 'code-manager.sources = {}')
+          File.write(File.join(dir, 'b.conf'), 'code-manager.sources = {}')
+          allow(File).to receive(:open).and_call_original
+          allow(File).to receive(:open).with(File.join(dir, 'a.conf'), anything).and_raise(Errno::EACCES)
+
+          expect(task.send(:confd_files)).to eq(File.join(dir, 'b.conf') => 'code-manager.sources = {}')
+          expect(task.send(:warnings)).to eq(["Could not read #{File.join(dir, 'a.conf')} on primary.example.com to check it for Code Manager settings: " \
+                                              'Permission denied. Check it yourself: the migration does not carry it.'])
+        end
+
+        it 'does not wait on a FIFO' do
+          File.mkfifo(File.join(dir, 'pipe.conf'))
+
+          expect(Timeout.timeout(5) { task.send(:confd_files) }).to eq({})
+          expect(task.send(:warnings)).to eq(["#{File.join(dir, 'pipe.conf')} on primary.example.com is not a regular file, so it was not checked " \
+                                              'for Code Manager settings. Check it yourself: the migration does not carry it.'])
+        end
+
+        it 'checks the start of a file that is too large, and says so' do
+          stub_const("#{described_class}::MAX_SCAN_SIZE", 10)
+          File.write(File.join(dir, 'big.conf'), "# 123456789\ncode-manager.sources = {}\n")
+
+          expect(task.send(:confd_files)).to eq(File.join(dir, 'big.conf') => '# 12345678')
+          expect(task.send(:warnings)).to eq(["#{File.join(dir, 'big.conf')} on primary.example.com is larger than 10 bytes; only the start of it " \
+                                              'was checked for Code Manager settings.'])
+        end
+      end
+    end
+
+    # These checks only warn, so an unexpected error in one is a note too.
+    describe 'a check that only warns' do
+      it 'carries on, with a note, when it fails unexpectedly' do
+        allow(task).to receive(:read_known_hosts).and_raise(FrozenError, 'SECRET')
+        allow(task).to receive(:confd_files).and_raise(RuntimeError, 'SECRET')
+        allow(task).to receive(:agent_setting).with(:runinterval).and_raise(NoMethodError, 'SECRET')
+        stub_catalog(cm: { 'sources' => sources })
+
+        output, status = run_task
+
+        expect(status).to be_nil
+        parsed = JSON.parse(output.first)
+        expect(parsed['_sensitive']['catalog_settings']).to eq("#{code_manager}::sources" => sources)
+        expect(parsed['known_hosts_file']).to eq('entries' => [], 'hashed' => 0)
+        frame = %r{ at [^ ]*get_code_manager_config(_spec)?\.rb:\d+:in [^)]*\)}
+        expect(parsed['warnings'].size).to eq(3)
+        expect(parsed['warnings'][0]).to match(%r{\ACould not check the catalog's age on primary\.example\.com \(NoMethodError#{frame}\. If you changed })
+        expect(parsed['warnings'][1]).to match(%r{\ACould not check the SSH host keys file on primary\.example\.com \(FrozenError#{frame}\. Check })
+        expect(parsed['warnings'][2]).to match(%r{\ACould not check Puppet Server's conf\.d for Code Manager settings on primary\.example\.com \(RuntimeError#{frame}\. Check })
+        expect(output.first).not_to include('SECRET')
+      end
+    end
+
+    describe "the catalog's age and environment" do
+      it "says when the catalog is older than twice the agent's run interval" do
+        allow(task).to receive(:now).and_return(Time.utc(2026, 12, 7, 5, 30, 0))
+        stub_catalog
+
+        output = result
+        expect(output['catalog']).to eq("#{catalog_path}, cached 2026-12-04T05:30:00Z (3 days ago), compiled in the environment 'production'")
+        expect(output['warnings']).to eq([
+                                           "The catalog cached at #{catalog_path} is 3 days old, more than twice the agent's run interval (30 minutes) " \
+                                           'on primary.example.com, so its agent may be disabled, failing or in noop mode. Code Manager settings changed since ' \
+                                           'then are not carried: set them on the new primary after the migration (to have them carried, run ' \
+                                           'Puppet on primary.example.com before running peadm::migrate).',
+                                         ])
+      end
+
+      [[45, false], [60, false], [61, true]].each do |minutes, warned|
+        it "#{warned ? 'says' : 'says nothing'} when the catalog is #{minutes} minutes old and the run interval is 30 minutes" do
+          allow(task).to receive(:now).and_return(Time.utc(2026, 12, 4, 5, 30, 0) + (minutes * 60))
+          stub_catalog
+
+          expect(result.key?('warnings')).to eq(warned)
+        end
+      end
+
+      # Puppet takes a run interval of 0 as running continuously.
+      it 'says nothing about its age when the run interval is 0' do
+        allow(task).to receive(:now).and_return(Time.utc(2026, 12, 7, 5, 30, 0))
+        allow(task).to receive(:agent_setting).with(:runinterval).and_return(0)
+        stub_catalog
+
+        expect(result).not_to have_key('warnings')
+      end
+
+      it "says when the catalog was compiled in an environment other than the agent's" do
+        allow(task).to receive(:agent_setting).with(:environment).and_return('feature_cm')
+        stub_catalog
+
+        expect(result['warnings']).to eq([
+                                           "The catalog cached at #{catalog_path} was compiled in the environment 'production', but the agent " \
+                                           "on primary.example.com is set to 'feature_cm' (expected where the classifier sets its environment). " \
+                                           "Code Manager settings in Hiera data in 'feature_cm' only are not carried: set them on the new primary " \
+                                           'after the migration (to have them carried, run Puppet on primary.example.com in that environment before ' \
+                                           'running peadm::migrate).',
+                                         ])
+      end
+
+      it "says nothing about the environment when the agent's setting could not be read" do
+        allow(task).to receive(:agent_setting).with(:environment).and_return(nil)
+        stub_catalog
+
+        expect(result).not_to have_key('warnings')
+      end
+
+      describe "reading the agent's settings" do
+        let(:settings) { instance_double(Puppet::Settings) }
+        let(:values) { instance_double(Puppet::Settings::ChainedValues) }
+
+        before(:each) do
+          allow(task).to receive(:agent_setting).and_call_original
+          allow(Puppet).to receive(:settings).and_return(settings)
+          allow(settings).to receive(:[]).with(:certname).and_return('primary.example.com')
+          allow(settings).to receive(:values).with(nil, :agent).and_return(values)
+        end
+
+        it "reads them from the agent's section of puppet.conf" do
+          allow(values).to receive(:interpolate).with(:runinterval).and_return(7200)
+
+          expect(task.send(:agent_setting, :runinterval)).to eq(7200)
+        end
+
+        it 'reads nothing, and says so, when a setting is not valid' do
+          allow(values).to receive(:interpolate).with(:runinterval).and_raise(Puppet::Settings::ValidationError, 'not a duration: SECRET')
+
+          expect(task.send(:agent_setting, :runinterval)).to be_nil
+          expect(task.send(:warnings)).to eq(["The agent's runinterval setting on primary.example.com is not valid " \
+                                              '(Puppet::Settings::ValidationError), so the catalog was not checked against it. If you changed Code ' \
+                                              'Manager settings since its last Puppet run, set them on the new primary after the migration.'])
+        end
+      end
+
+      [[90, '1 minute ago'], [119 * 60, '119 minutes ago'], [3 * 3600, '3 hours ago'], [47 * 3600, '47 hours ago'], [49 * 3600, '2 days ago']].each do |seconds, said|
+        it "gives an age of #{seconds} seconds as #{said}" do
+          allow(task).to receive(:now).and_return(Time.utc(2026, 12, 4, 5, 30, 0) + seconds)
+          allow(task).to receive(:agent_setting).with(:runinterval).and_return(0)
+          stub_catalog
+
+          expect(result['catalog']).to include("(#{said})")
+        end
       end
     end
 

@@ -1585,7 +1585,7 @@ Run on a PE primary to read its Code Manager settings from the PE Master node gr
 
 Data type: `Optional[Boolean]`
 
-Also read the values that the two Code Manager classes had in the catalog this primary's agent last cached, wherever they were set; name those that hold a secret; and check the private key and OAuth token files they name, and the PE Master group's r10k_private_key. Fails if that catalog is missing, unreadable, not this primary's, has no puppet_enterprise::profile::master class, or is older than the PE Master group's settings, or if a file is not one to copy. peadm::migrate sets it.
+Also read the values that the two Code Manager classes had in the catalog this primary's agent last cached, wherever they were set; name those that hold a secret (for sources and git_repositories, only the entries that hold one, unless all do); check the private key and OAuth token files they name, and the PE Master group's r10k_private_key; list the SSH host keys file's hosts; and note an old catalog or one from another environment, or Code Manager settings in a Puppet Server conf.d file other than PE's own. Fails if that catalog is missing, unreadable, not this primary's, has no puppet_enterprise::profile::master class, or is older than the PE Master group's settings, or if a file is not one to copy. peadm::migrate sets it.
 
 ### <a name="get_group_rules"></a>`get_group_rules`
 
@@ -2818,7 +2818,11 @@ token files they name: the r10k settings of its PE Master node group
 (remote, deploy key, known hosts, git provider), and those its last catalog
 used wherever they are set, such as several control repos (sources) set in
 Hiera data in the control repo. Settings from the catalog that hold a secret
-are named, not carried. See documentation/migration/migrating.md.
+are named, not carried; for sources and git_repositories, only the entries
+that hold one are left out (unless all do, or the catalog marks the setting
+Sensitive). It also warns about an old catalog, and about SSH host keys and
+conf.d Code Manager settings that the migration backup does not carry. See
+documentation/migration/migrating.md.
 
 #### Parameters
 

@@ -31,10 +31,15 @@ require 'zlib'
 # used and which it did not, and that several groups could be the PE
 # Infrastructure group; and, with catalog, that the group's configuration data
 # for a Code Manager class had no effect because the catalog has Code Manager
-# off (see check_current). Node group names and ids, the catalog path, class
-# names and this node's certname only, never setting values. The same lines go
-# to stderr, which Bolt shows only with --stream, so peadm::migrate prints
-# them.
+# off (see check_current), that the catalog may be out of date (see
+# check_catalog_age and check_catalog_environment), that Puppet Server's conf.d has Code Manager settings outside
+# PE's own files (see check_confd), and that a file it checks could not be
+# read, or a check that only warns could not run (see advisory). Node group
+# names and ids, file paths, class names, environment names, durations, byte
+# counts, error classes, system error messages, this task's own source lines
+# and this node's certname only, never setting values. The same
+# lines go to stderr, which Bolt shows only with --stream, so peadm::migrate
+# prints them.
 #
 # With the catalog parameter true (peadm::migrate only), it also reads the
 # values that this node's last catalog used for the two Code Manager classes,
@@ -51,11 +56,23 @@ require 'zlib'
 #     and those that hold a secret, name: private keys and OAuth token files
 #     (see FILE_SETTINGS and FILE_KEYS). Each one, and the PE Master group's
 #     r10k_private_key, is checked first (see check_files).
-#   secrets: names only of the settings that hold a secret (see SECRETS,
-#     from_catalog and secret?). They are never carried, and their values
-#     never reach the output, apart from the files they name.
-#   catalog: which catalog was read: its path, when it was cached, and the
-#     environment it was compiled in.
+#   secrets: names only of the settings left out because they hold a secret
+#     (see SECRETS, from_catalog and secret?): sources and git_repositories
+#     only when they cannot be split (see split_secret_entries), as when
+#     every entry holds one or the catalog marks them Sensitive.
+#     Their values never reach the output, apart from the files they name.
+#   secret_entries: sources and git_repositories carried without their
+#     entries that hold a secret, each with labels for those entries: a
+#     source's name, or a position counting from 0 (see
+#     split_secret_entries). The entries' values never reach the output,
+#     apart from the files they name.
+#   known_hosts_file: the entries of the SSH host keys file r10k reads,
+#     which the migration does not carry, by host names and key type, never
+#     the key, and a count of those whose host names are hashed (see
+#     KNOWN_HOSTS_FILE and known_hosts_entries). peadm::migrate names those
+#     that the r10k_known_hosts it carries does not list.
+#   catalog: which catalog was read: its path, when it was cached and how
+#     long ago, and the environment it was compiled in.
 #
 # It fails if the cached catalog is older than the PE Master group's
 # configuration data for a setting it carries, or has Code Manager on where
@@ -179,6 +196,32 @@ class GetCodeManagerConfig
     'r10k_postrun' => 'r10k_postrun',
   }.freeze
   CARRIED_AS_PROFILE = ['r10k_known_hosts'].freeze
+  # The settings whose entries are each a repository: a secret in one entry
+  # leaves out that entry only (see split_secret_entries). The deprecated
+  # git_settings is left out whole, as its own Git settings are not entries.
+  ENTRY_SETTINGS = { CODE_MANAGER => 'sources', CODE_MANAGEMENT => 'git_repositories' }.freeze
+
+  # The file r10k reads SSH host keys from, as pe-puppet. PE writes
+  # r10k_known_hosts into it (puppet_enterprise::master::code_management);
+  # the migration backup does not carry it.
+  KNOWN_HOSTS_FILE = '/opt/puppetlabs/server/data/puppetserver/.ssh/known_hosts'
+  # Puppet Server's conf.d, which the migration backup does not carry either,
+  # and PE's own files for Code Manager's settings in it (PE 2026.0 and later
+  # also write code-manager-database.conf, with code-manager.database).
+  PUPPETSERVER_CONFD = '/etc/puppetlabs/puppetserver/conf.d'
+  PE_CODE_MANAGER_FILES = ['code-manager.conf', 'code-manager-database.conf'].freeze
+  # A top-level code-manager key in a HOCON file, at the start of a line:
+  # code-manager { ... }, code-manager: ..., or code-manager.sources = ....
+  # PE's other code-manager keys are nested and indented, such as
+  # webserver.code-manager in webserver.conf.
+  CODE_MANAGER_HOCON = %r{^"?code-manager"?\s*(?:[:=\{]|\.)}.freeze
+  # How much of the host keys file, or of a conf.d file, is read.
+  MAX_SCAN_SIZE = 1024 * 1024
+  # The end of a note about one of those files that could not be checked.
+  CHECK_IT_YOURSELF = 'Check it yourself: the migration does not carry it.'
+  # A source name that is printed as it is: anything else, which could hold a
+  # credential or be read as a position, is given by its position.
+  PLAIN_SOURCE_NAME = %r{\A[\w.-]{1,29}\z}.freeze
 
   # Settings that are secrets themselves: the Forge token (code_management
   # passes its own to code_manager, so code_manager's is named only when
@@ -255,12 +298,19 @@ class GetCodeManagerConfig
     # be a setting such as an r10k remote with a credential in it. Instead,
     # give the class, the method or constant name a NameError reports, and the
     # first line of this task in the backtrace (or the first line, if none is).
+    # What the task was reading (add_catalog sets it), or the classifier.
+    source, kind = @step || [url, CLASSIFIER_ERROR]
+    error!("Unexpected error reading the Code Manager settings from #{source}: #{error_where(e)}", kind)
+  end
+
+  # An unexpected error, without e.message: its class, the method or constant
+  # name a NameError reports, and the first line of this task in the
+  # backtrace (or the first line, if none is).
+  def error_where(e)
     missing_name = " (#{e.name})" if e.is_a?(NameError) && e.name
     backtrace = e.backtrace || []
     line = backtrace.find { |frame| frame.start_with?(__FILE__) } || backtrace.first
-    # What the task was reading (add_catalog sets it), or the classifier.
-    source, kind = @step || [url, CLASSIFIER_ERROR]
-    error!("Unexpected error reading the Code Manager settings from #{source}: #{e.class}#{missing_name} at #{line}", kind)
+    "#{e.class}#{missing_name} at #{line}"
   end
 
   def groups
@@ -312,9 +362,15 @@ class GetCodeManagerConfig
     @step = [catalog_path, CATALOG_ERROR]
     catalog = catalog_classes
     check_current(catalog, data, group_on)
+    advisory("the catalog's age", 'If you changed Code Manager settings since its last Puppet run, set them on the new primary after the ' \
+                                  'migration.') { check_catalog_age(catalog) }
+    advisory("the catalog's environment", 'If you keep Code Manager settings in Hiera data in an environment other than the ' \
+                                          "catalog's, set them on the new primary after the migration.") { check_catalog_environment(catalog) }
     found = from_catalog(catalog[:classes], catalog[:sensitive], settings)
     @step = ['the files the settings name', FILE_ERROR]
-    refs = file_refs(found[:carried].merge(found[:secrets].compact))
+    # A setting carried without its entries that hold a secret still names
+    # the files of all of its entries, by their places in the whole setting.
+    refs = file_refs(found[:carried].merge(found[:secrets].compact).merge(found[:split]))
     if settings.key?('r10k_private_key')
       refs << ["#{PROFILE}::r10k_private_key", "#{PROFILE}::r10k_private_key in the PE Master node group #{label(pe_master)}", settings['r10k_private_key'], :key]
     end
@@ -324,6 +380,10 @@ class GetCodeManagerConfig
     files = refs.reject { |setting, _where, _path, _kind| setting == "#{PROFILE}::r10k_private_key" }
     result['_sensitive']['key_files'] = files.each_with_object({}) { |(setting, _where, path), paths| (paths[setting] ||= []) << path }
     result['secrets'] = found[:secrets].keys.sort
+    result['secret_entries'] = found[:secret_entries]
+    host_keys = advisory('the SSH host keys file', "Check #{KNOWN_HOSTS_FILE} yourself: the migration does not carry it.") { known_hosts_entries(read_known_hosts) }
+    result['known_hosts_file'] = host_keys || { 'entries' => [], 'hashed' => 0 }
+    advisory("Puppet Server's conf.d for Code Manager settings", "Check #{PUPPETSERVER_CONFD} yourself: the migration does not carry it.") { check_confd }
     result['catalog'] = catalog[:about]
     result['not_carried'] = (result['not_carried'] - found[:accounted] - result['secrets'] + found[:named]).uniq
   end
@@ -366,6 +426,187 @@ class GetCodeManagerConfig
          'catalog: set it on the new primary only if you want it, since the migration turns Code Manager on.')
   end
 
+  # These two note when the catalog may not have Code Manager settings
+  # changed since it was compiled. Neither stops the migration, as the
+  # catalog may still be the one wanted, and the plan prints their notes
+  # again when the migration finishes, so their advice holds then too.
+  #
+  # When the catalog is older than twice the agent's run interval, the agent
+  # may be disabled, failing, or set to noop (which does not cache its
+  # catalog). A run interval of 0, which Puppet takes as running
+  # continuously, is not checked.
+  def check_catalog_age(catalog)
+    interval = agent_setting(:runinterval).to_i
+    age = now - catalog[:cached_at]
+    return unless interval > 0 && age > 2 * interval
+    note("The catalog cached at #{catalog_path} is #{duration(age)} old, more than twice the agent's run interval (#{duration(interval)}) " \
+         "on #{certname}, so its agent may be disabled, failing or in noop mode. Code Manager settings changed since then are not carried: set them on " \
+         "the new primary after the migration (to have them carried, run Puppet on #{certname} before running peadm::migrate).")
+  end
+
+  # When the catalog was compiled in an environment other than the one the
+  # agent is set to. Where the classifier sets the environment, the agent's
+  # own is not used, so this note is then expected.
+  def check_catalog_environment(catalog)
+    environment = printable(agent_setting(:environment))
+    return if environment.empty? || environment == catalog[:environment]
+    note("The catalog cached at #{catalog_path} was compiled in the environment '#{catalog[:environment]}', but the agent on #{certname} " \
+         "is set to '#{environment}' (expected where the classifier sets its environment). Code Manager settings in Hiera data in " \
+         "'#{environment}' only are not carried: set them on the new primary after the migration (to have them carried, run Puppet on " \
+         "#{certname} in that environment before running peadm::migrate).")
+  end
+
+  # A time in seconds, in whole minutes, hours or days.
+  def duration(seconds)
+    minutes = [seconds, 0].max.to_i / 60
+    return plural(minutes, 'minute') if minutes < 120
+    return plural(minutes / 60, 'hour') if minutes < 48 * 60
+    plural(minutes / (24 * 60), 'day')
+  end
+
+  def plural(count, unit)
+    "#{count} #{unit}#{'s' unless count == 1}"
+  end
+
+  # A setting of the agent's section of puppet.conf, such as its run
+  # interval or environment.
+  # Nil, with a note, when the setting is not valid.
+  def agent_setting(name)
+    Puppet.settings.values(nil, :agent).interpolate(name)
+  rescue Puppet::Settings::SettingsError => e
+    # Not e.message, which can quote the setting's value.
+    note("The agent's #{name} setting on #{certname} is not valid (#{e.class}), so the catalog was not checked against it. If you changed " \
+         'Code Manager settings since its last Puppet run, set them on the new primary after the migration.')
+    nil
+  end
+
+  # Runs a check that only warns. An unexpected error in it is a note too,
+  # naming the check, the error (see error_where) and what to do instead
+  # (otherwise), and the check gives nil.
+  def advisory(what, otherwise)
+    yield
+  rescue StandardError => e
+    note("Could not check #{what} on #{certname} (#{error_where(e)}). #{otherwise}")
+    nil
+  end
+
+  # The current time, for the age of the catalog (stubbed in the specs).
+  def now
+    Time.now
+  end
+
+  # The text of KNOWN_HOSTS_FILE, or nil if there is none, or it cannot be
+  # read, is not a regular file or is too large to check (with a note).
+  def read_known_hosts
+    bytes = read_bytes(KNOWN_HOSTS_FILE, MAX_SCAN_SIZE + 1)
+    if bytes.nil?
+      note("#{KNOWN_HOSTS_FILE} on #{certname} is not a regular file, so its SSH host keys were not checked. #{CHECK_IT_YOURSELF}")
+      return nil
+    end
+    if bytes.bytesize > MAX_SCAN_SIZE
+      note("#{KNOWN_HOSTS_FILE} on #{certname} is larger than #{MAX_SCAN_SIZE} bytes, so its SSH host keys were not checked. #{CHECK_IT_YOURSELF}")
+      return nil
+    end
+    utf8(bytes)
+  rescue Errno::ENOENT
+    nil
+  rescue Errno::ELOOP
+    note("#{KNOWN_HOSTS_FILE} on #{certname} is a symbolic link, which is not followed, so its SSH host keys were not checked. #{CHECK_IT_YOURSELF}")
+    nil
+  rescue SystemCallError => e
+    # Not e.message, which quotes the path as it is.
+    note("Could not read #{KNOWN_HOSTS_FILE} on #{certname} to check its SSH host keys: #{SystemCallError.new(nil, e.errno).message}. " \
+         "#{CHECK_IT_YOURSELF}")
+    nil
+  end
+
+  # The host keys file's entries, as host names and key type, never the key:
+  # {"entries": [{"hosts": [...], "type": ...}], "hashed": n}, where n counts
+  # the entries whose host names are hashed, which cannot be read. Comments,
+  # @revoked keys and lines without a key are left out, and another marker,
+  # such as @cert-authority, goes before the key type. Names are shown as
+  # text only.
+  def known_hosts_entries(text)
+    found = { 'entries' => [], 'hashed' => 0 }
+    utf8(text).each_line do |line|
+      fields = line.split
+      next if fields.empty? || fields.first.start_with?('#') || fields.first == '@revoked'
+      marker = fields.shift if fields.first.start_with?('@')
+      next if fields.size < 3
+      if fields.first.start_with?('|')
+        found['hashed'] += 1
+        next
+      end
+      hosts = fields.first.split(',').reject(&:empty?).map { |host| printable(host) }
+      # A certificate authority's key (@cert-authority) keeps its marker: sshkey
+      # cannot write one, so it never matches r10k_known_hosts.
+      type = marker ? "#{printable(marker)} #{printable(fields[1])}" : printable(fields[1])
+      found['entries'] << { 'hosts' => hosts, 'type' => type } unless hosts.empty?
+    end
+    found
+  end
+
+  # Notes the files in Puppet Server's conf.d, other than PE's own, that set
+  # Code Manager settings (CODE_MANAGER_HOCON), by path only.
+  def check_confd
+    paths = confd_files.select { |_path, text| text.match?(CODE_MANAGER_HOCON) }.keys.map { |path| printable(path) }
+    return if paths.empty?
+    note("These files in #{PUPPETSERVER_CONFD} on #{certname} set Code Manager settings outside the files PE manages for Code " \
+         "Manager (#{PE_CODE_MANAGER_FILES.join(' and ')}): #{paths.join(', ')}. The migration does not carry them, and this check does " \
+         'not print the settings in them: copy them to the new primary, or move their settings into Hiera data or the PE Master node group.')
+  end
+
+  # The text of each .conf file in PUPPETSERVER_CONFD other than PE's own
+  # Code Manager files, by path, as far as MAX_SCAN_SIZE, with a note for
+  # each that is not a regular file or cannot be read. (Puppet Server also
+  # reads other kinds of file there, which are not checked.)
+  def confd_files
+    paths = Dir.glob(File.join(PUPPETSERVER_CONFD, '*.conf')).sort - PE_CODE_MANAGER_FILES.map { |file| File.join(PUPPETSERVER_CONFD, file) }
+    paths.each_with_object({}) do |path, files|
+      text = read_confd_file(path)
+      files[path] = text if text
+    end
+  end
+
+  def read_confd_file(path)
+    bytes = read_bytes(path, MAX_SCAN_SIZE + 1)
+    if bytes.nil?
+      note("#{printable(path)} on #{certname} is not a regular file, so it was not checked for Code Manager settings. #{CHECK_IT_YOURSELF}")
+      return nil
+    end
+    if bytes.bytesize > MAX_SCAN_SIZE
+      note("#{printable(path)} on #{certname} is larger than #{MAX_SCAN_SIZE} bytes; only the start of it was checked for Code Manager settings.")
+      bytes = bytes.byteslice(0, MAX_SCAN_SIZE)
+    end
+    utf8(bytes)
+  rescue Errno::ELOOP
+    note("#{printable(path)} on #{certname} is a symbolic link, which is not followed, so it was not checked for Code Manager settings. " \
+         "#{CHECK_IT_YOURSELF}")
+    nil
+  rescue SystemCallError => e
+    note("Could not read #{printable(path)} on #{certname} to check it for Code Manager settings: #{SystemCallError.new(nil, e.errno).message}. " \
+         "#{CHECK_IT_YOURSELF}")
+    nil
+  end
+
+  # Up to limit bytes of a file, or nil when it is not a regular file. It is
+  # read as root, so the file itself is not followed if it is a symbolic
+  # link (ELOOP), and a FIFO or device is not waited on. (A directory in its
+  # path can still be one.)
+  def read_bytes(path, limit)
+    File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+      return nil unless file.stat.file?
+      file.read(limit).to_s
+    end
+  end
+
+  # Text that can be split and matched, whatever its bytes: a copy (what a
+  # read gives at end of file, nil.to_s, can be frozen), as UTF-8, with
+  # invalid bytes replaced.
+  def utf8(bytes)
+    bytes.to_s.dup.force_encoding(Encoding::UTF_8).scrub('?')
+  end
+
   # Sorts the catalog's settings. classes: the parameters of the two Code
   # Manager classes, by class; sensitive: the names of those that are
   # Sensitive, by class; settings: what the PE Master group carries. Returns,
@@ -377,10 +618,14 @@ class GetCodeManagerConfig
   #     passes down, and the profile's names of the NOT_CARRIED settings,
   #     which are named by their own;
   #   named: the NOT_CARRIED settings that are set to other than the default;
-  #   secrets: the settings that hold a secret, by name, with the value of
-  #     those from CATALOG_SETTINGS (for the files they name).
+  #   secrets: the settings left out whole because they hold a secret, by
+  #     name, with the value of those from CATALOG_SETTINGS (for the files
+  #     they name);
+  #   secret_entries: the ENTRY_SETTINGS carried without some of their
+  #     entries, each with labels for the entries left out;
+  #   split: those settings' whole values (for the files they name).
   def from_catalog(classes, sensitive, settings)
-    found = { carried: {}, accounted: [], named: [], secrets: {} }
+    found = { carried: {}, accounted: [], named: [], secrets: {}, secret_entries: {}, split: {} }
     SECRETS.each do |klass, names|
       names.each { |name| found[:secrets]["#{klass}::#{name}"] = nil unless unset?(classes[klass][name]) }
     end
@@ -404,8 +649,18 @@ class GetCodeManagerConfig
         found[:accounted] << "#{PROFILE}::#{profile_name}" if profile_name
         # PE's default, or the PE Master group carries it as the profile's setting.
         next if value == default || (profile_name && settings.key?(profile_name))
-        if sensitive[klass].include?(name) || secret?(name, value)
-          found[:secrets][key] = value
+        marked_sensitive = sensitive[klass].include?(name)
+        if marked_sensitive || secret?(name, value)
+          # A setting the catalog marks Sensitive is left out whole: its value
+          # is in the catalog in plain text, and none of it is to be carried.
+          kept, labels = split_secret_entries(klass, name, value) unless marked_sensitive
+          if kept
+            found[:carried][key] = kept
+            found[:secret_entries][key] = labels
+            found[:split][key] = value
+          else
+            found[:secrets][key] = value
+          end
         else
           carried_key = CARRIED_AS_PROFILE.include?(name) ? "#{PROFILE}::#{name}" : key
           found[:carried][carried_key] = value
@@ -413,6 +668,38 @@ class GetCodeManagerConfig
       end
     end
     found
+  end
+
+  # For a setting of ENTRY_SETTINGS that holds a secret, its entries that do
+  # not, and labels for those that do: a source's name when it is a plain one
+  # (PLAIN_SOURCE_NAME, and not like a token), or else its position, and a
+  # git_repositories entry's position. Positions count from 0 in the old
+  # primary's whole setting, such as [1] for the second entry. Each entry is
+  # judged as secret? judges the whole setting. Returns [kept, labels], or nil
+  # (so that the whole setting is named) for any other setting, for a value
+  # that is a Sensitive one as a whole (a __ptype) or is neither a Hash nor an
+  # Array, and when every entry holds a secret, or none does.
+  def split_secret_entries(klass, name, value)
+    return nil unless ENTRY_SETTINGS[klass] == name
+    case value
+    when Hash
+      return nil if value.key?('__ptype')
+      left_out = value.keys.select { |source| secret?(name, { source => value[source] }) }
+      kept = value.reject { |source, _entry| left_out.include?(source) }
+      labels = left_out.map { |source| source_label(source, value.keys.index(source)) }
+    when Array
+      left_out = value.each_index.select { |index| secret?(name, [value[index]]) }
+      kept = value.reject.with_index { |_entry, index| left_out.include?(index) }
+      labels = left_out.map { |index| "[#{index}]" }
+    else
+      return nil
+    end
+    [kept, labels] unless kept.empty? || left_out.empty?
+  end
+
+  def source_label(source, index)
+    text = source.to_s
+    (text.match?(PLAIN_SOURCE_NAME) && !text.match?(TOKEN_USER)) ? text : "[#{index}]"
   end
 
   # The profile's name for a code_management setting it passes down, or nil.
@@ -450,12 +737,13 @@ class GetCodeManagerConfig
     Array(list).each_with_index.select { |entry, _index| entry.is_a?(Hash) }.map { |entry, index| ["#{prefix}[#{index}]", entry] }
   end
 
-  # A URL with a credential anywhere in the value, or a value that is not
-  # plain data (Puppet writes a Sensitive value inside a hash as rich data, a
-  # hash with a __ptype key).
+  # A URL with a credential anywhere in the value, a hash's keys included (a
+  # source can be named by its remote), or a value that is not plain data
+  # (Puppet writes a Sensitive value inside a hash as rich data, a hash with
+  # a __ptype key).
   def credential?(value)
     case value
-    when Hash then value.key?('__ptype') || value.values.any? { |item| credential?(item) }
+    when Hash then value.key?('__ptype') || value.any? { |key, item| credential?(key.to_s) || credential?(item) }
     when Array then value.any? { |item| credential?(item) }
     when String then credential_url?(value)
     else false
@@ -564,8 +852,10 @@ class GetCodeManagerConfig
   #   present: which of the two classes it has;
   #   code_manager_on: the profile's code_manager_auto_configure (nil if the
   #     catalog does not have it);
-  #   about: which catalog it is (its path, when it was cached, and its
-  #     environment).
+  #   cached_at: when it was cached;
+  #   environment: the environment it was compiled in, as text only;
+  #   about: which catalog it is (its path, when it was cached and how long
+  #     ago, and its environment).
   # Fails if there is no catalog for this node with the profile class, so
   # that a missing catalog is not taken for no settings. Errors never quote
   # the catalog.
@@ -582,13 +872,17 @@ class GetCodeManagerConfig
     resources.each { |resource| classes[resource['title'].to_s.downcase] = resource if resource['type'] == 'Class' }
     catalog_missing!("has no #{PROFILE} class") unless classes.key?(PROFILE)
     found = Hash[CODE_MANAGER_CLASSES.map { |klass| [klass, classes[klass] || {}] }]
-    about = "#{catalog_path}, cached #{File.mtime(catalog_path).utc.strftime('%Y-%m-%dT%H:%M:%SZ')}, " \
-            "compiled in the environment '#{printable(catalog['environment'])}'"
+    cached_at = File.mtime(catalog_path)
+    environment = printable(catalog['environment'])
+    about = "#{catalog_path}, cached #{cached_at.utc.strftime('%Y-%m-%dT%H:%M:%SZ')} (#{duration(now - cached_at)} ago), " \
+            "compiled in the environment '#{environment}'"
     {
       classes: found.transform_values { |resource| set(resource['parameters']) },
       sensitive: found.transform_values { |resource| Array(resource['sensitive_parameters']).map(&:to_s) },
       present: CODE_MANAGER_CLASSES.select { |klass| classes.key?(klass) },
       code_manager_on: set(classes[PROFILE]['parameters'])['code_manager_auto_configure'],
+      cached_at: cached_at,
+      environment: environment,
       about: about,
     }
   rescue Errno::ENOENT

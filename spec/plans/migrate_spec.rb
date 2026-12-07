@@ -12,6 +12,9 @@ require 'tmpdir'
 describe 'peadm::migrate' do
   include BoltSpec::Plans
 
+  # What the task reports, besides settings, when the catalog leaves nothing out
+  # and the old primary has no SSH host keys file.
+  NO_CATALOG_FINDINGS = { 'secret_entries' => {}, 'known_hosts_file' => { 'entries' => [], 'hashed' => 0 } }.freeze
   # What peadm::get_code_manager_config says about the catalog it read.
   CACHED_CATALOG = "/opt/puppetlabs/puppet/cache/client_data/catalog/old_primary.json, cached 2026-12-04T05:30:00Z, compiled in the environment 'production'"
 
@@ -85,23 +88,25 @@ describe 'peadm::migrate' do
   # catalog: what the task read from the old primary's catalog (see
   # stub_code_manager_catalog!); nothing by default.
   def stub_code_manager_config!(settings = {}, not_carried = [], warnings = nil, catalog = {})
-    catalog = { 'catalog_settings' => {}, 'key_files' => {}, 'secrets' => [] }.merge(catalog)
+    catalog = NO_CATALOG_FINDINGS.merge('catalog_settings' => {}, 'key_files' => {}, 'secrets' => []).merge(catalog)
     output = {
       '_sensitive' => Puppet::Pops::Types::PSensitiveType::Sensitive.new({ 'settings' => settings }.merge(catalog.slice('catalog_settings', 'key_files'))),
       'not_carried' => not_carried,
-      'secrets' => catalog['secrets'],
       'catalog' => CACHED_CATALOG,
-    }
+    }.merge(catalog.slice('secrets', 'secret_entries', 'known_hosts_file'))
     # Only when the task has something to say, such as which node group it read.
     output['warnings'] = warnings unless warnings.nil?
     allow_task('peadm::get_code_manager_config').with_targets([old_primary_host]).always_return(output)
   end
 
   # With what the task also read from the old primary's catalog (PE-49231
-  # multi-repo): the settings it carries, the key files they name, and the
-  # names of settings that hold a secret.
-  def stub_code_manager_catalog!(settings = {}, not_carried = [], catalog_settings:, key_files: {}, secrets: [])
-    stub_code_manager_config!(settings, not_carried, nil, 'catalog_settings' => catalog_settings, 'key_files' => key_files, 'secrets' => secrets)
+  # multi-repo): the settings it carries, the key files they name, the names
+  # of settings that hold a secret, the entries left out of settings carried
+  # without them, and the SSH host keys file's entries.
+  def stub_code_manager_catalog!(settings = {}, not_carried = [], catalog_settings:, key_files: {}, secrets: [], secret_entries: {},
+                                 known_hosts_file: NO_CATALOG_FINDINGS['known_hosts_file'])
+    stub_code_manager_config!(settings, not_carried, nil, 'catalog_settings' => catalog_settings, 'key_files' => key_files, 'secrets' => secrets,
+                                                          'secret_entries' => secret_entries, 'known_hosts_file' => known_hosts_file)
   end
 
   # Stub the old primary's license file(s). A nil content mirrors the
@@ -1395,7 +1400,7 @@ describe 'peadm::migrate' do
         )
       end
       expect_out_message.with_params(
-        'Warning: migration finished, but these Code Manager settings on the old primary were not carried across: ' \
+        'Warning: migration finished, but these Code Manager settings on the old primary were not carried across, or not in full: ' \
         "#{not_carried.join(', ')}. Set them on the new primary.",
       )
 
@@ -1518,7 +1523,8 @@ describe 'peadm::migrate' do
         stub_full_flow!
         expect_task('peadm::get_code_manager_config').with_targets([old_primary_host]).with_params('catalog' => true, '_catch_errors' => true)
                                                      .always_return('_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} },
-                                                                    'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG)
+                                                                    'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG,
+                                                                    **NO_CATALOG_FINDINGS)
 
         expect(run_plan('peadm::migrate', base_params)).to be_ok
       end
@@ -1769,30 +1775,191 @@ describe 'peadm::migrate' do
           )
         end
         expect_out_message.with_params(
-          'Warning: migration finished, but these Code Manager settings on the old primary were not carried across: ' \
+          'Warning: migration finished, but these Code Manager settings on the old primary were not carried across, or not in full: ' \
           "#{prefix}code_manager_certname, #{secrets.last}, #{secrets.first}. Set them on the new primary.",
         )
 
         expect(run_plan('peadm::migrate', base_params)).to be_ok
       end
 
-      # The task treats a whole setting as a secret, so a credential in one
-      # repository's entry drops the entries of every repository.
-      it 'says what is lost when sources or git_repositories holds a secret' do
+      # The task names the whole setting when every entry holds a secret, or
+      # the catalog marks it Sensitive.
+      it 'says what is lost when the whole of sources or git_repositories holds a secret' do
         stub_full_flow!
         stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: {}, secrets: ["#{cm}::sources", "#{cmg}::git_repositories"])
         expect_out_message.with_params(
           "Warning: #{cm}::sources is set on the old primary but holds a secret, so none of the repositories it lists is " \
-          'carried across, including those without a secret. Until it is set, Code Manager on the new primary deploys only ' \
-          'the repository in r10k_remote, if one is set. Set it on the new primary after the migration.',
+          'carried across. Until it is set, Code Manager on the new primary deploys only the repository in r10k_remote, ' \
+          'if one is set. Set it on the new primary after the migration.',
         )
         expect_out_message.with_params(
           "Warning: #{cmg}::git_repositories is set on the old primary but holds a secret, so the Git settings of none of the " \
-          'repositories it lists are carried across, including those without a secret, and Code Manager on the new primary ' \
-          'uses the global Git settings for them. Set it on the new primary after the migration.',
+          'repositories it lists are carried across, and Code Manager on the new primary uses the global Git settings for them. ' \
+          'Set it on the new primary after the migration.',
         )
 
         expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      it 'warns about the entries left out of a setting carried without them, now and when the migration finishes' do
+        stub_full_flow!
+        stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: { "#{cm}::sources" => sources, "#{cmg}::git_repositories" => [{}] },
+                                   secret_entries: { "#{cm}::sources" => ['private', 'vendor'], "#{cmg}::git_repositories" => ['[1]'] })
+        expect_install_pe_conf_data("#{prefix}r10k_remote" => remote, "#{cm}::sources" => sources, "#{cmg}::git_repositories" => [{}])
+        expect_out_message.with_params(
+          "Warning: #{cm}::sources is carried across without these entries, which hold a secret: private, vendor. " \
+          'Until you add them, by setting the whole setting on the new primary after the migration, Code Manager there does not deploy them.',
+        )
+        expect_out_message.with_params(
+          "Warning: #{cmg}::git_repositories is carried across without these entries, which hold a secret: [1] (positions count from 0). " \
+          'Until you add them, by setting the whole setting on the new primary after the migration, Code Manager there uses the global ' \
+          'Git settings for those repositories.',
+        )
+        expect_out_message.with_params(
+          'Warning: migration finished, but these Code Manager settings on the old primary were not carried across, or not in full: ' \
+          "#{cm}::sources (entries private, vendor; set the whole setting), " \
+          "#{cmg}::git_repositories (entries [1], positions count from 0; set the whole setting). Set them on the new primary.",
+        )
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      it 'says that positions count from 0 when some of the labels are positions' do
+        stub_full_flow!
+        stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: { "#{cm}::sources" => sources },
+                                   secret_entries: { "#{cm}::sources" => ['vendor', '[2]'] })
+        expect_out_message.with_params(message_containing('which hold a secret: vendor, [2] (positions count from 0). '))
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      describe 'the SSH host keys file' do
+        let(:file) { '/opt/puppetlabs/server/data/puppetserver/.ssh/known_hosts' }
+        let(:entries) do
+          [
+            # PE wrote this one from r10k_known_hosts (name github.com, with an alias).
+            { 'hosts' => ['github.com', '140.82.112.3'], 'type' => 'ssh-ed25519' },
+            # Added by hand: another host, and github.com with another key type.
+            { 'hosts' => ['gitlab.example.com'], 'type' => 'ssh-rsa' },
+            { 'hosts' => ['github.com'], 'type' => 'ssh-rsa' },
+          ]
+        end
+        # The r10k_known_hosts that PE wrote the first entry from.
+        let(:listed) { [known_hosts.first.merge('host_aliases' => ['140.82.112.3'])] }
+
+        it 'warns about the entries that r10k_known_hosts does not list, now and when the migration finishes' do
+          stub_full_flow!
+          stub_code_manager_catalog!({ 'r10k_remote' => remote, 'r10k_known_hosts' => listed }, catalog_settings: {},
+                                     known_hosts_file: { 'entries' => entries, 'hashed' => 2 })
+          warning = "#{file} on old_primary has SSH host keys that r10k_known_hosts does not list: gitlab.example.com (ssh-rsa), " \
+                    'github.com (ssh-rsa); and 2 entries whose host names are hashed, which cannot be checked against r10k_known_hosts. ' \
+                    'The migration does not carry that file: add those hosts to r10k_known_hosts, or copy the file to the same path on ' \
+                    'the new primary (only copying it carries the hashed entries), before Code Manager deploys there.'
+          expect_out_message.with_params("Warning: #{warning}")
+          expect_out_message.with_params("Warning: migration finished, but #{warning}")
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+
+        it 'says nothing when r10k_known_hosts lists every entry' do
+          stub_full_flow!
+          stub_code_manager_catalog!({ 'r10k_remote' => remote, 'r10k_known_hosts' => listed }, catalog_settings: {},
+                                     known_hosts_file: { 'entries' => [entries.first], 'hashed' => 0 })
+          expect_out_message.with_params(message_containing('SSH host keys')).not_be_called
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+
+        # PE writes r10k_known_hosts through sshkey, which writes these short
+        # key type names as the full ones.
+        it 'takes the short key type names in r10k_known_hosts as the full ones' do
+          stub_full_flow!
+          short = [{ 'name' => 'github.com', 'type' => 'rsa', 'key' => 'AAAAB3Nza' }, { 'name' => 'gitlab.example.com', 'type' => 'ed25519', 'key' => 'AAAAC3Nza' }]
+          stub_code_manager_catalog!({ 'r10k_remote' => remote, 'r10k_known_hosts' => short }, catalog_settings: {},
+                                     known_hosts_file: { 'entries' => [{ 'hosts' => ['github.com'], 'type' => 'ssh-rsa' },
+                                                                       { 'hosts' => ['gitlab.example.com'], 'type' => 'ssh-ed25519' }], 'hashed' => 0 })
+          expect_out_message.with_params(message_containing('SSH host keys')).not_be_called
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+
+        # sshkey writes an entry's name and host_aliases only, so another host
+        # name on the same line would be lost.
+        it 'names the host names of an entry that r10k_known_hosts does not cover' do
+          stub_full_flow!
+          by_address = [{ 'name' => '140.82.112.3', 'type' => 'ssh-ed25519', 'key' => 'AAAAC3Nza' }]
+          stub_code_manager_catalog!({ 'r10k_remote' => remote, 'r10k_known_hosts' => by_address }, catalog_settings: {},
+                                     known_hosts_file: { 'entries' => [entries.first], 'hashed' => 0 })
+          expect_out_message.with_params(message_containing('r10k_known_hosts does not list: github.com (ssh-ed25519). ')).be_called_times(2)
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+
+        it 'takes the host_aliases of r10k_known_hosts entries as listed' do
+          stub_full_flow!
+          aliased = [
+            { 'name' => 'github.com', 'type' => 'ssh-ed25519', 'key' => 'AAAAC3Nza', 'host_aliases' => ['140.82.112.3'] },
+            { 'name' => 'gitlab.example.com', 'type' => 'rsa', 'key' => 'AAAAB3Nza', 'host_aliases' => '10.0.0.5' },
+          ]
+          stub_code_manager_catalog!({ 'r10k_remote' => remote, 'r10k_known_hosts' => aliased }, catalog_settings: {},
+                                     known_hosts_file: { 'entries' => [entries.first, { 'hosts' => ['gitlab.example.com', '10.0.0.5'], 'type' => 'ssh-rsa' }],
+                                                         'hashed' => 0 })
+          expect_out_message.with_params(message_containing('SSH host keys')).not_be_called
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+
+        it 'warns about every entry when r10k_known_hosts is not set anywhere' do
+          stub_full_flow!
+          stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: {}, known_hosts_file: { 'entries' => [entries[1]], 'hashed' => 0 })
+          expect_out_message.with_params(message_containing('r10k_known_hosts does not list: gitlab.example.com (ssh-rsa). ')).be_called_times(2)
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+
+        it 'names at most 5 host names of an entry' do
+          stub_full_flow!
+          aliases = { 'hosts' => (1..8).map { |n| "h#{n}.example.com" }, 'type' => 'ssh-rsa' }
+          stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: {}, known_hosts_file: { 'entries' => [aliases], 'hashed' => 0 })
+          listed = (1..5).map { |n| "h#{n}.example.com" }.join(',')
+          expect_out_message.with_params(message_containing("does not list: #{listed} and 3 more (ssh-rsa). ")).be_called_times(2)
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+
+        it 'says that only copying the file carries a certificate authority key' do
+          stub_full_flow!
+          ca = { 'hosts' => ['*.example.com'], 'type' => '@cert-authority ssh-rsa' }
+          stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: {}, known_hosts_file: { 'entries' => [ca], 'hashed' => 0 })
+          expect_out_message.with_params(message_containing(
+            'does not list: *.example.com (@cert-authority ssh-rsa). The migration does not carry that file: add those hosts to ' \
+            'r10k_known_hosts (not a @cert-authority key, which only copying the file carries), or copy the file',
+          )).be_called_times(2)
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+
+        it 'names at most 20 entries' do
+          stub_full_flow!
+          many = (0..24).map { |n| { 'hosts' => ["h#{n}.example.com"], 'type' => 'ssh-rsa' } }
+          stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: {}, known_hosts_file: { 'entries' => many, 'hashed' => 0 })
+          listed = (0..19).map { |n| "h#{n}.example.com (ssh-rsa)" }.join(', ')
+          expect_out_message.with_params(message_containing("does not list: #{listed}, and 5 more. ")).be_called_times(2)
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+
+        it 'compares the entries with the r10k_known_hosts it carries, from wherever it comes' do
+          stub_full_flow!
+          stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: { "#{prefix}r10k_known_hosts" => listed },
+                                     known_hosts_file: { 'entries' => [entries.first], 'hashed' => 1 })
+          # Now and when the migration finishes.
+          expect_out_message.with_params(message_containing('has 1 entry whose host names are hashed, which cannot be checked against r10k_known_hosts. ' \
+                                                            'The migration does not carry that file: copy it to the same path on the new primary'))
+                            .be_called_times(2)
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
       end
 
       [
@@ -1838,9 +2005,39 @@ describe 'peadm::migrate' do
         ['secrets that are not setting names', {
           '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => ['']
         }],
+        ['entries left out that are not listed by setting', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [],
+          'secret_entries' => { 'puppet_enterprise::master::code_manager::sources' => [] }, 'catalog' => CACHED_CATALOG
+        }],
+        ['entries left out of a setting the task never carries', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [],
+          'secret_entries' => { 'puppet_enterprise::master::code_manager::post_environment_hooks' => ['[0]'] }, 'catalog' => CACHED_CATALOG
+        }],
+        ['entries left out of a setting the task carries but never splits', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [],
+          'secret_entries' => { 'puppet_enterprise::master::code_manager::timeouts_deploy' => ['[0]'] }, 'catalog' => CACHED_CATALOG
+        }],
+        ['an SSH host keys entry with an empty host name', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [],
+          'known_hosts_file' => { 'entries' => [{ 'hosts' => [''], 'type' => 'ssh-rsa' }], 'hashed' => 0 }, 'catalog' => CACHED_CATALOG
+        }],
+        ['a negative count of hashed SSH host keys', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [],
+          'known_hosts_file' => { 'entries' => [], 'hashed' => -1 }, 'catalog' => CACHED_CATALOG
+        }],
+        ['SSH host keys without their key type', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [],
+          'known_hosts_file' => { 'entries' => [{ 'hosts' => ['github.com'] }], 'hashed' => 0 }, 'catalog' => CACHED_CATALOG
+        }],
+        ['no count of hashed SSH host keys', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [],
+          'known_hosts_file' => { 'entries' => [] }, 'catalog' => CACHED_CATALOG
+        }],
       ].each do |what, output|
         it "stops before the backup when the task returns #{what}" do
           stub_full_flow!
+          # Each row has one defect; what it does not give is fine.
+          output = NO_CATALOG_FINDINGS.merge(output)
           allow_task('peadm::get_code_manager_config').with_targets([old_primary_host]).always_return(output)
           expect_nothing_changed
 

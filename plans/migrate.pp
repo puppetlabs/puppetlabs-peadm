@@ -6,7 +6,11 @@
 # (remote, deploy key, known hosts, git provider), and those its last catalog
 # used wherever they are set, such as several control repos (sources) set in
 # Hiera data in the control repo. Settings from the catalog that hold a secret
-# are named, not carried. See documentation/migration/migrating.md.
+# are named, not carried; for sources and git_repositories, only the entries
+# that hold one are left out (unless all do, or the catalog marks the setting
+# Sensitive). It also warns about an old catalog, and about SSH host keys and
+# conf.d Code Manager settings that the migration backup does not carry. See
+# documentation/migration/migrating.md.
 #
 # @param old_primary_host
 #   The existing PE primary server that will be migrated from
@@ -194,11 +198,14 @@ plan peadm::migrate (
   # and OAuth token file they name. This is done before the backup, so if it
   # stops the plan, nothing has been backed up or installed. Messages name
   # settings but never print their values (a remote URL can hold a
-  # credential). File paths are printed only when the task finds a file that
-  # is not one to copy, when a copy, the delete of its local copy or the
-  # chown after the install fails, and in the warning about files to copy to a
-  # replica. (With replica_host, add_replica's copy to the replica names its
-  # key too, even when it works.)
+  # credential). They do print the names of sources left out because they hold
+  # a secret (or their positions, when a name is not a plain one), and the host
+  # names and key types of SSH host keys. File paths are printed only when the
+  # task finds a file that is not one to copy, when a copy, the delete of its
+  # local copy or the chown after the install fails, in the warning about
+  # files to copy to a replica, and in the task's notes about the catalog, the
+  # SSH host keys file and conf.d files. (With replica_host, add_replica's
+  # copy to the replica names its key too, even when it works.)
   $old_primary_target = get_targets($old_primary_host)[0]
   # For messages: the hosts may be given as one-element lists, which would
   # print with brackets.
@@ -246,6 +253,14 @@ plan peadm::migrate (
     }]
     and $code_manager_read['not_carried'] =~ Array[String[1]]
     and $code_manager_read['secrets'] =~ Array[String[1]]
+    and $code_manager_read['secret_entries'] =~ Hash[Enum[
+        'puppet_enterprise::master::code_manager::sources',
+        'puppet_enterprise::master::code_management::git_repositories',
+    ], Array[String[1], 1]]
+    and $code_manager_read['known_hosts_file'] =~ Struct[{
+        'entries' => Array[Struct[{ 'hosts' => Array[String[1], 1], 'type' => String[1] }]],
+        'hashed'  => Integer[0],
+    }]
     and $code_manager_read['catalog'] =~ String[1]) {
     'peadm::get_code_manager_config returned output in an unexpected form'
   }
@@ -258,12 +273,14 @@ plan peadm::migrate (
       |- MSG
   }
 
-  # What the task says about which node group it read (that it is not named
-  # PE Master, which of several it used, or that several groups could be the
-  # PE Infrastructure group), and that the group's data for a Code Manager
-  # class had no effect because the old primary's catalog has Code Manager
-  # off. The settings below are checked after this, and a failure can name
-  # "the PE Master node group", so say which group it was first.
+  # What the task notes: which node group it read (that it is not named PE
+  # Master, which of several it used, or that several groups could be the PE
+  # Infrastructure group); that the group's data for a Code Manager class had
+  # no effect because the old primary's catalog has Code Manager off; that the
+  # catalog may be out of date (its age, or its environment); conf.d files
+  # with Code Manager settings; and a file or check it could not read or run.
+  # The settings below are checked after this, and a failure can name "the PE
+  # Master node group", so say which group it was first.
   # Bolt shows a task's stderr only with --stream, so print it here, and again
   # when the migration finishes.
   $code_manager_notes = $code_manager_read['warnings'] ? {
@@ -277,8 +294,8 @@ plan peadm::migrate (
   # settings: the PE Master group's r10k settings. catalog_settings: what the
   # old primary's last catalog used for the others, by Hiera key (the task
   # leaves out those the group carries). key_files: the SSH key and OAuth token
-  # files that the catalog's settings name, by setting, including settings that
-  # hold a secret and are not carried.
+  # files that the catalog's settings name, by setting, including settings, or
+  # entries of them, that hold a secret and are not carried.
   $pe_master_settings = $code_manager_output['settings']
   $catalog_settings = $code_manager_output['catalog_settings']
   $catalog_key_files = $code_manager_output['key_files']
@@ -345,6 +362,85 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
       Nothing has been changed: fix them on ${old_primary_name}, then run peadm::migrate again.${catalog_note}
       |- MSG
   }
+  # The file r10k reads SSH host keys from (KNOWN_HOSTS_FILE in the task),
+  # which the migration backup does not carry. PE writes r10k_known_hosts
+  # into it with sshkey, each entry as its name and host_aliases, so those
+  # are written again on the new primary: name the host names of each entry
+  # that r10k_known_hosts does not cover for the entry's key type, at most 5
+  # of an entry and 20 entries. sshkey writes the short key type names as the
+  # full ones. Hashed host names cannot be compared, so they are counted.
+  $known_hosts_path = '/opt/puppetlabs/server/data/puppetserver/.ssh/known_hosts'
+  $key_type_names = {
+    'rsa'        => 'ssh-rsa',
+    'dsa'        => 'ssh-dss',
+    'ed25519'    => 'ssh-ed25519',
+    'ecdsa-sk'   => 'sk-ecdsa-sha2-nistp256@openssh.com',
+    'ed25519-sk' => 'sk-ssh-ed25519@openssh.com',
+  }
+  $known_hosts_file = $code_manager_read['known_hosts_file']
+  $known_hosts_listed = $known_hosts ? { Array[Hash] => $known_hosts, default => [] }
+  $unlisted_entries = $known_hosts_file['entries'].map |$entry| {
+    $covered = $known_hosts_listed.filter |$host| {
+      ($key_type_names[$host['type']].lest || { $host['type'] }) == $entry['type']
+    }.map |$host| {
+      $aliases = $host['host_aliases'] ? {
+        Array   => $host['host_aliases'],
+        String  => [$host['host_aliases']],
+        default => [],
+      }
+      [$host['name']] + $aliases
+    }.flatten
+    $uncovered = $entry['hosts'].filter |$name| { !($name in $covered) }
+    empty($uncovered) ? {
+      true    => undef,
+      default => $entry + { 'hosts' => $uncovered },
+    }
+  }.filter |$entry| { $entry =~ NotUndef }
+  $unlisted_host_keys = $unlisted_entries.map |$entry| {
+    $more_hosts = ($entry['hosts'].length > 5) ? {
+      true    => " and ${entry['hosts'].length - 5} more",
+      default => '',
+    }
+    "${entry['hosts'][0, 5].join(',')}${more_hosts} (${entry['type']})"
+  }
+  $unlisted_shown = ($unlisted_host_keys.length > 20) ? {
+    true    => $unlisted_host_keys[0, 20] + ["and ${unlisted_host_keys.length - 20} more"],
+    default => $unlisted_host_keys,
+  }
+  $unlisted_part = empty($unlisted_shown) ? {
+    true    => [],
+    default => ["SSH host keys that r10k_known_hosts does not list: ${unlisted_shown.join(', ')}"],
+  }
+  $hashed_part = $known_hosts_file['hashed'] ? {
+    0       => [],
+    1       => ['1 entry whose host names are hashed, which cannot be checked against r10k_known_hosts'],
+    default => ["${known_hosts_file['hashed']} entries whose host names are hashed, which cannot be checked against r10k_known_hosts"],
+  }
+  $host_key_parts = $unlisted_part + $hashed_part
+  # Hashed entries, and a certificate authority's key (its type starts with a
+  # marker such as @cert-authority), which sshkey cannot write, are carried
+  # only by copying the file.
+  $copy_the_file = 'copy the file to the same path on the new primary'
+  $host_key_advice = if empty($unlisted_entries) {
+    'copy it to the same path on the new primary'
+  } elsif $unlisted_entries.any |$entry| { $entry['type'] =~ /\A@/ } {
+    "add those hosts to r10k_known_hosts (not a @cert-authority key, which only copying the file carries), or ${copy_the_file}"
+  } elsif $known_hosts_file['hashed'] > 0 {
+    "add those hosts to r10k_known_hosts, or ${copy_the_file} (only copying it carries the hashed entries)"
+  } else {
+    "add those hosts to r10k_known_hosts, or ${copy_the_file}"
+  }
+  $known_hosts_warning = if empty($host_key_parts) {
+    undef
+  } else {
+    @("MSG"/L)
+      ${known_hosts_path} on ${old_primary_name} has ${host_key_parts.join('; and ')}. \
+      The migration does not carry that file: ${host_key_advice}, before Code Manager deploys there.
+      |- MSG
+  }
+  if $known_hosts_warning {
+    out::message("Warning: ${known_hosts_warning}")
+  }
   $code_manager_not_carried = $code_manager_read['not_carried']
   $code_manager_not_carried.each |$setting| {
     out::message(@("MSG"/L))
@@ -353,19 +449,20 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
       |- MSG
   }
   $code_manager_secrets = $code_manager_read['secrets']
-  # The task treats a whole setting as a secret, so a secret in one entry of
-  # these leaves out every entry, and the warning says what that loses.
+  # When the task leaves out sources or git_repositories whole (every entry
+  # holds a secret, or the catalog marks it Sensitive), the warning says what
+  # that loses.
   # sources lists the repositories to deploy (without it, Code Manager
   # deploys r10k_remote alone); git_repositories holds Git settings (keys,
   # tokens, proxies) for repositories, matched by their remote.
   $repository_list_notes = {
     'puppet_enterprise::master::code_manager::sources'              => @(NOTE/L),
-      so none of the repositories it lists is carried across, including those without a secret. \
+      so none of the repositories it lists is carried across. \
       Until it is set, Code Manager on the new primary deploys only the repository in r10k_remote, if one is set
       |- NOTE
     'puppet_enterprise::master::code_management::git_repositories' => @(NOTE/L),
-      so the Git settings of none of the repositories it lists are carried across, including those \
-      without a secret, and Code Manager on the new primary uses the global Git settings for them
+      so the Git settings of none of the repositories it lists are carried across, \
+      and Code Manager on the new primary uses the global Git settings for them
       |- NOTE
   }
   $code_manager_secrets.each |$setting| {
@@ -373,6 +470,26 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
     out::message(@("MSG"/L))
       Warning: ${setting} is set on the old primary but holds a secret, ${not_carried_note}. \
       Set it on the new primary after the migration.
+      |- MSG
+  }
+  # The settings carried without their entries that hold a secret, each with
+  # labels for those entries (a source's name, or a position counting from
+  # 0). Adding them back means setting the whole setting, which then
+  # overrides the carried one.
+  $code_manager_secret_entries = $code_manager_read['secret_entries']
+  $entry_losses = {
+    'puppet_enterprise::master::code_manager::sources'              => 'does not deploy them',
+    'puppet_enterprise::master::code_management::git_repositories' => 'uses the global Git settings for those repositories',
+  }
+  $code_manager_secret_entries.each |$setting, $entries| {
+    $positions_note = ($entries.any |$label| { $label =~ /\A\[\d+\]\z/ }) ? {
+      true    => ' (positions count from 0)',
+      default => '',
+    }
+    out::message(@("MSG"/L))
+      Warning: ${setting} is carried across without these entries, which hold a secret: ${entries.join(', ')}${positions_note}. \
+      Until you add them, by setting the whole setting on the new primary after the migration, Code Manager there \
+      ${entry_losses[$setting]}.
       |- MSG
   }
   $catalog_carried = $catalog_settings.keys
@@ -706,10 +823,17 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
   unless $install_license_content {
     out::message('Warning: migration finished but no license key was installed on the new primary')
   }
-  $not_carried_at_end = ($code_manager_not_carried + $code_manager_secrets).unique
+  $entries_not_carried = $code_manager_secret_entries.map |$setting, $entries| {
+    $positions_note = ($entries.any |$label| { $label =~ /\A\[\d+\]\z/ }) ? {
+      true    => ', positions count from 0',
+      default => '',
+    }
+    "${setting} (entries ${entries.join(', ')}${positions_note}; set the whole setting)"
+  }
+  $not_carried_at_end = ($code_manager_not_carried + $code_manager_secrets + $entries_not_carried).unique
   unless empty($not_carried_at_end) {
     out::message(@("MSG"/L))
-      Warning: migration finished, but these Code Manager settings on the old primary were not carried across: \
+      Warning: migration finished, but these Code Manager settings on the old primary were not carried across, or not in full: \
       ${not_carried_at_end.join(', ')}. Set them on the new primary.
       |- MSG
   }
@@ -721,6 +845,9 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
   }
   if $key_owner_warning {
     out::message("Warning: migration finished, but it ${key_owner_warning}")
+  }
+  if $known_hosts_warning {
+    out::message("Warning: migration finished, but ${known_hosts_warning}")
   }
   if $replica_files_warning {
     out::message("Warning: migration finished, but ${replica_files_warning}")
