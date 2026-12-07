@@ -209,6 +209,36 @@ plan peadm::restore (
     $recovery_opts[$key] == true
   }
 
+  # infra-assistant, patching-service and workflow-service load their secret key
+  # only when they start. One left running while its keys or database are
+  # replaced would keep using a key that is no longer on disk: it would encrypt
+  # new data with that key and, after a custom or migration restore of its
+  # database, could not read the restored data. Stop the installed ones before
+  # anything is restored, for every restore type (puppet-backup's config scope
+  # restores the app databases on some PE builds), and again before their keys
+  # are restored (see below). They are started again, if enabled, so they load
+  # whatever keys are on disk by then: by `puppet-infrastructure configure
+  # --no-recover` below when the node's local configuration
+  # (conf.d/nodes/<certname>.conf) already enables them, and otherwise (for
+  # example on a new primary in a migration) by the final Puppet run. This
+  # first stop records which were running, so the plan can warn at the end
+  # about any that did not come back. A unit that fails to stop fails the plan.
+  $stop_app_services = peadm::app_db_secret_services().values.map |$svc| {
+    [
+      "if systemctl cat pe-${svc}.service >/dev/null 2>&1",
+      "then if systemctl is-active --quiet pe-${svc}.service; then echo 'active: pe-${svc}'; fi",
+      "echo 'Stopping pe-${svc}'",
+      "systemctl stop pe-${svc}.service || { echo 'Could not stop pe-${svc}' >&2; exit 1; }",
+      "else echo 'pe-${svc} is not installed, so it is not stopped'",
+      'fi',
+    ].join('; ')
+  }.join(' && ')
+  out::message('# Stopping the infra-assistant, patching and workflow services')
+  $app_services_stop_output = run_command($stop_app_services, $primary_target).first['stdout']
+  $app_services_were_active = String($app_services_stop_output.lest || { '' }).split("\n").filter |$line| {
+    $line =~ /^active: /
+  }.map |$line| { $line.regsubst(/^active: /, '').strip }
+
   if getvar('recovery_opts.classifier') {
     if $restore_type == 'migration' {
       out::message('# Migrating classification')
@@ -427,26 +457,13 @@ plan peadm::restore (
                    pe-orchestration-services puppet pe-puppetdb
     | CMD
 
-  # infra-assistant, patching-service and workflow-service load their secret key
-  # only when they start. A service left running while its keys are replaced below
-  # would keep using a key that is no longer on disk: it would encrypt new data
-  # with that key and, after a custom or migration restore of its database, could
-  # not read the restored data. Stop the installed ones for every restore type.
-  # They are started again, if enabled, so they load whatever keys are on disk by
-  # then: by `puppet-infrastructure configure --no-recover` below when the node's
-  # local configuration (conf.d/nodes/<certname>.conf) already enables them, and
-  # otherwise (for example on a new primary in a migration) by the final Puppet run.
-  # A unit that fails to stop fails the plan before any key is replaced.
-  out::message('# Stopping the infra-assistant, patching and workflow services')
-  $stop_app_db_services = peadm::app_db_secret_services().values.map |$svc| {
-    [
-      "if systemctl cat pe-${svc}.service >/dev/null 2>&1",
-      "then echo 'Stopping pe-${svc}'; systemctl stop pe-${svc}.service",
-      "else echo 'pe-${svc} is not installed, so it is not stopped'",
-      'fi',
-    ].join('; ')
-  }
-  run_command($stop_app_db_services.join(' && '), $primary_target)
+  # Stop them again: the certs restore and the recovery restore above run
+  # `puppet-infrastructure configure`, which starts them if the node's local
+  # configuration enables them, with the keys still on disk then. None may run
+  # while its keys are replaced below. A unit that fails to stop fails the plan
+  # before any key is replaced.
+  out::message('# Stopping the infra-assistant, patching and workflow services again before their keys are restored')
+  run_command($stop_app_services, $primary_target)
 
   # Restore secrets/keys.json if it exists
   out::message('# Restoring ldap secret key if it exists')
@@ -675,6 +692,30 @@ plan peadm::restore (
   # workflow services stopped with them are started again, if enabled, by the
   # `puppet-infrastructure configure` run above or by that puppet_runonce.)
   peadm::wait_until_service_ready('all', $primary_target)
+
+  # That wait does not cover the infra-assistant, patching and workflow
+  # services. Those that were running before the restore start again only if
+  # PE has them enabled, so warn about any that are not running now, for
+  # example one started by hand while its enable parameter is false.
+  unless $app_services_were_active.empty {
+    $check_app_services = $app_services_were_active.map |$svc| {
+      "systemctl is-active --quiet ${svc}.service || echo ${svc}"
+    }.join('; ')
+    $app_services_check = run_command($check_app_services, $primary_target, '_catch_errors' => true).first
+    $app_services_down = $app_services_check.ok ? {
+      true    => $app_services_check['stdout'].split(/\s+/).filter |$svc| { $svc in $app_services_were_active },
+      default => $app_services_were_active,
+    }
+    unless $app_services_down.empty {
+      # lint:ignore:strict_indent
+      out::message(@("MSG"/L))
+        Warning: these services were running before the restore and are not running now: ${app_services_down.join(', ')}. \
+        PE starts them only when they are enabled in its configuration. Enable them there, or start them with \
+        'systemctl start' on ${primary_target.peadm::certname()}.
+        |- MSG
+      # lint:endignore
+    }
+  }
 
   # The certs-scope restore re-issues this primary's certificate through the
   # filesystem CA (bumping $cadir/serial), but the database-backed CA restored
