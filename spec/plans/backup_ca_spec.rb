@@ -171,6 +171,17 @@ describe 'peadm::backup_ca' do
       expect(call_log.last).to eq(make_dir)
     end
 
+    # With an external PostgreSQL there is no local pe-postgres user, and
+    # puppet-backup does not stage anything as pe-postgres, so there is
+    # nothing to check.
+    it 'carries on when there is no local pe-postgres user' do
+      result, call_log = run_with_ca_backend('database', access: 'nouser')
+      expect(result).to be_ok
+      check = call_log.find { |c| traversal_check?(c) }
+      expect(check).to include('elif ! id pe-postgres >/dev/null 2>&1; then echo nouser;')
+      expect(call_log).to include(make_dir, ca_export, certs_backup)
+    end
+
     it 'shell-quotes output_directory inside the check' do
       custom = '/backups/my dir'
       result, call_log = run_with_ca_backend('database', params.merge('output_directory' => custom))

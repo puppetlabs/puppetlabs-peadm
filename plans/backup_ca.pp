@@ -32,16 +32,19 @@ plan peadm::backup_ca(
   # exported. Check it here instead. `test -x` needs search permission on
   # every component of the path. pe-postgres has no login shell, hence
   # `-s /bin/sh`. A missing output_directory is left to the mkdir below, which
-  # fails as before.
+  # fails as before. puppet-backup stages nothing as pe-postgres with an
+  # external PostgreSQL, where there is usually no local pe-postgres user, so
+  # the check is skipped when that user does not exist.
   # (PE-49202)
   if $ca_backend == 'database' {
     $traverse = shellquote("test -x ${shellquote($output_directory)}")
     $access = run_command(@("CMD"/L), $target).first['stdout'].strip
       if [ ! -d ${shellquote($output_directory)} ]; then echo missing; \
+      elif ! id pe-postgres >/dev/null 2>&1; then echo nouser; \
       elif su -s /bin/sh pe-postgres -c ${traverse}; then echo ok; else echo denied; fi
       | CMD
     case $access {
-      'ok', 'missing': {}
+      'ok', 'missing', 'nouser': {}
       'denied': {
         fail_plan(
           "The pe-postgres user cannot traverse ${output_directory} (or one of its parents) on ${target}, or the check run as pe-postgres failed. On a database-backed CA, puppet-backup writes part of the backup as pe-postgres, so choose an output_directory it can reach, such as /tmp or a root-owned directory with mode 0711 (not a home directory).", # lint:ignore:140chars
