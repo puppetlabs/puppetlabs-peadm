@@ -258,11 +258,12 @@ plan peadm::migrate (
       |- MSG
   }
 
-  # What the task says about which node group it read: that it is not named PE
-  # Master, which of several it used, or that several groups could be the PE
-  # Infrastructure group. The settings below are checked after this, and a
-  # failure can name "the PE Master node group", so say which group it was
-  # first.
+  # What the task says about which node group it read (that it is not named
+  # PE Master, which of several it used, or that several groups could be the
+  # PE Infrastructure group), and that the group's data for a Code Manager
+  # class had no effect because the old primary's catalog has Code Manager
+  # off. The settings below are checked after this, and a failure can name
+  # "the PE Master node group", so say which group it was first.
   # Bolt shows a task's stderr only with --stream, so print it here, and again
   # when the migration finishes.
   $code_manager_notes = $code_manager_read['warnings'] ? {
@@ -352,9 +353,25 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
       |- MSG
   }
   $code_manager_secrets = $code_manager_read['secrets']
+  # The task treats a whole setting as a secret, so a secret in one entry of
+  # these leaves out every entry, and the warning says what that loses.
+  # sources lists the repositories to deploy (without it, Code Manager
+  # deploys r10k_remote alone); git_repositories holds Git settings (keys,
+  # tokens, proxies) for repositories, matched by their remote.
+  $repository_list_notes = {
+    'puppet_enterprise::master::code_manager::sources'              => @(NOTE/L),
+      so none of the repositories it lists is carried across, including those without a secret. \
+      Until it is set, Code Manager on the new primary deploys only the repository in r10k_remote, if one is set
+      |- NOTE
+    'puppet_enterprise::master::code_management::git_repositories' => @(NOTE/L),
+      so the Git settings of none of the repositories it lists are carried across, including those \
+      without a secret, and Code Manager on the new primary uses the global Git settings for them
+      |- NOTE
+  }
   $code_manager_secrets.each |$setting| {
+    $not_carried_note = $repository_list_notes[$setting].lest || { 'so it is not carried across' }
     out::message(@("MSG"/L))
-      Warning: ${setting} is set on the old primary but holds a secret, so it is not carried across. \
+      Warning: ${setting} is set on the old primary but holds a secret, ${not_carried_note}. \
       Set it on the new primary after the migration.
       |- MSG
   }
@@ -709,7 +726,7 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
     out::message("Warning: migration finished, but ${replica_files_warning}")
   }
   unless empty($code_manager_notes) {
-    out::message("Warning: migration finished. About how the old primary's PE Master node group was found: ${code_manager_notes.join(' ')}")
+    out::message("Warning: migration finished. About the old primary's Code Manager settings: ${code_manager_notes.join(' ')}")
   }
 
   # The migration has succeeded, so delete the backup copies it made (PE-48753).

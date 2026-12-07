@@ -810,7 +810,9 @@ describe GetCodeManagerConfig do
     # The old primary's cached catalog: the profile class, and the two Code
     # Manager classes with these settings on top of what PE always has.
     # sensitive: the names of Sensitive parameters, by class (:cm or :cmg).
-    def stub_catalog(cm: {}, cmg: {}, profile_class: true, code_manager_class: true, name: 'primary.example.com', sensitive: {})
+    # profile: the profile class's parameters (a PE catalog always has
+    # code_manager_auto_configure, a Boolean with a default).
+    def stub_catalog(cm: {}, cmg: {}, profile: { 'code_manager_auto_configure' => true }, profile_class: true, code_manager_class: true, name: 'primary.example.com', sensitive: {})
       resources = [
         { 'type' => 'File', 'title' => '/etc/puppetlabs/r10k/r10k.yaml', 'parameters' => { 'content' => 'SECRET' }, 'sensitive_parameters' => ['content'] },
         { 'type' => 'Class', 'title' => title(code_management), 'parameters' => code_management_params.merge(cmg), 'sensitive_parameters' => sensitive[:cmg] },
@@ -818,10 +820,17 @@ describe GetCodeManagerConfig do
       if code_manager_class
         resources << { 'type' => 'Class', 'title' => title(code_manager), 'parameters' => code_manager_params.merge(cm), 'sensitive_parameters' => sensitive[:cm] }
       end
-      resources << { 'type' => 'Class', 'title' => title(profile_name), 'parameters' => {} } if profile_class
+      resources << { 'type' => 'Class', 'title' => title(profile_name), 'parameters' => profile } if profile_class
       resources.each { |resource| resource.delete('sensitive_parameters') if resource['sensitive_parameters'].nil? }
       allow(File).to receive(:read).with(catalog_path).and_return({ 'name' => name, 'environment' => 'production', 'resources' => resources }.to_json)
       allow(File).to receive(:mtime).with(catalog_path).and_return(Time.utc(2026, 12, 4, 5, 30, 0))
+    end
+
+    # A catalog compiled with Code Manager off: the profile and code_management
+    # have code_manager_auto_configure false, and there is no code_manager.
+    def stub_catalog_code_manager_off(cmg: {})
+      stub_catalog(code_manager_class: false, profile: { 'code_manager_auto_configure' => false },
+                   cmg: { 'code_manager_auto_configure' => false }.merge(cmg))
     end
 
     def result
@@ -876,9 +885,86 @@ describe GetCodeManagerConfig do
     end
 
     it 'reads a catalog without code_manager, as when Code Manager is off' do
-      stub_catalog(code_manager_class: false, cmg: { 'git_proxy' => 'http://proxy.example.com:3128' })
+      stub_catalog_code_manager_off(cmg: { 'git_proxy' => 'http://proxy.example.com:3128' })
 
       expect(result['_sensitive']['catalog_settings']).to eq("#{code_management}::git_proxy" => 'http://proxy.example.com:3128')
+    end
+
+    # The PE Master group can keep configuration data for code_manager after
+    # Code Manager is turned off. No Puppet run adds the class while it stays
+    # off, so the data is named rather than compared.
+    it "does not compare the PE Master group's configuration data for code_manager when the catalog has Code Manager off, and names it" do
+      stub_groups(pe_master(config_data: { code_manager => { 'deploy_pool_size' => 4, 'sources' => sources } }))
+      stub_catalog_code_manager_off
+
+      output = result
+      expect(output['_sensitive']['catalog_settings']).to eq({})
+      expect(output['not_carried']).to eq(["#{code_manager}::deploy_pool_size", "#{code_manager}::sources"])
+      # migrate turns Code Manager on, so say why that data is named.
+      expect(output['warnings']).to eq([
+                                         "The catalog cached at #{catalog_path} has Code Manager off, so the PE Master node group's " \
+                                         "configuration data for #{code_manager} had no effect on primary.example.com. It is listed as not " \
+                                         'carried across, not checked against the catalog: set it on the new primary only if you want it, ' \
+                                         'since the migration turns Code Manager on.',
+                                       ])
+    end
+
+    it 'says nothing about configuration data when the catalog has Code Manager off and the group has none for code_manager' do
+      stub_catalog_code_manager_off
+
+      expect(result).not_to have_key('warnings')
+    end
+
+    it 'succeeds when the PE Master group and the catalog both have Code Manager on' do
+      stub_groups(pe_master(classes: profile('code_manager_auto_configure' => true),
+                            config_data: { code_manager => { 'deploy_pool_size' => 4 } }))
+      stub_catalog(cm: { 'deploy_pool_size' => 4 })
+
+      expect(result['_sensitive']['catalog_settings']).to eq("#{code_manager}::deploy_pool_size" => 4)
+    end
+
+    it 'still compares the configuration data for code_management when the catalog has Code Manager off' do
+      stub_groups(pe_master(config_data: {
+                              code_manager => { 'deploy_pool_size' => 4 },
+                              code_management => { 'git_proxy' => 'http://gitproxy.example.com:3128' },
+                            }))
+      stub_catalog_code_manager_off
+
+      msg = expect_error(["values for: #{code_management}::git_proxy. Run Puppet on primary.example.com"], 'peadm/catalog-out-of-date')
+      expect(msg).not_to include("#{code_manager}::")
+    end
+
+    # Code Manager was turned on in the group after the catalog was compiled:
+    # the next Puppet run adds code_manager, with settings the catalog lacks.
+    it 'fails when the PE Master group turns Code Manager on and the catalog has it off' do
+      stub_groups(pe_master(classes: profile('code_manager_auto_configure' => true),
+                            config_data: { code_manager => { 'deploy_pool_size' => 4 } }))
+      stub_catalog_code_manager_off
+
+      expect_error(["have other values for: #{profile_name}::code_manager_auto_configure. Run Puppet on primary.example.com"],
+                   'peadm/catalog-out-of-date')
+    end
+
+    it "fails when the PE Master group's configuration data turns Code Manager off and the catalog has it on" do
+      stub_groups(pe_master(config_data: { profile_name => { 'code_manager_auto_configure' => false } }))
+      stub_catalog(profile: { 'code_manager_auto_configure' => true })
+
+      expect_error(["have other values for: #{profile_name}::code_manager_auto_configure."], 'peadm/catalog-out-of-date')
+    end
+
+    # Only a catalog that has Code Manager off explains a missing code_manager.
+    it 'compares the configuration data for code_manager when the catalog lacks the class but does not have Code Manager off' do
+      stub_groups(pe_master(config_data: { code_manager => { 'deploy_pool_size' => 4 } }))
+      stub_catalog(code_manager_class: false, profile: { 'code_manager_auto_configure' => true })
+
+      expect_error(["have other values for: #{code_manager}::deploy_pool_size."], 'peadm/catalog-out-of-date')
+    end
+
+    it 'compares the configuration data for code_manager when the catalog does not say whether Code Manager is on' do
+      stub_groups(pe_master(config_data: { code_manager => { 'deploy_pool_size' => 4 } }))
+      stub_catalog(code_manager_class: false, profile: {})
+
+      expect_error(["have other values for: #{code_manager}::deploy_pool_size."], 'peadm/catalog-out-of-date')
     end
 
     it "leaves out empty settings and settings that equal PE's default, and carries ones that differ" do
@@ -951,7 +1037,7 @@ describe GetCodeManagerConfig do
                             }))
       stub_catalog(cm: { 'timeouts_sync' => 450, 'sources' => sources })
 
-      expect_error(["The catalog cached at #{catalog_path} is older than the PE Master node group's configuration data, which has other " \
+      expect_error(["The catalog cached at #{catalog_path} is older than the PE Master node group's settings, which have other " \
                     "values for: #{code_manager}::timeouts_sync, #{code_management}::git_proxy. Run Puppet on primary.example.com, then try again."],
                    'peadm/catalog-out-of-date')
     end

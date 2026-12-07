@@ -1585,7 +1585,7 @@ Run on a PE primary to read its Code Manager settings from the PE Master node gr
 
 Data type: `Optional[Boolean]`
 
-Also read the values that the two Code Manager classes had in the catalog this primary's agent last cached, wherever they were set; name those that hold a secret; and check the private key and OAuth token files they name, and the PE Master group's r10k_private_key. Fails if that catalog is missing, unreadable, not this primary's, has no puppet_enterprise::profile::master class, or is older than the PE Master group's configuration data, or if a file is not one to copy. peadm::migrate sets it.
+Also read the values that the two Code Manager classes had in the catalog this primary's agent last cached, wherever they were set; name those that hold a secret; and check the private key and OAuth token files they name, and the PE Master group's r10k_private_key. Fails if that catalog is missing, unreadable, not this primary's, has no puppet_enterprise::profile::master class, or is older than the PE Master group's settings, or if a file is not one to copy. peadm::migrate sets it.
 
 ### <a name="get_group_rules"></a>`get_group_rules`
 

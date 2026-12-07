@@ -92,7 +92,7 @@ describe 'peadm::migrate' do
       'secrets' => catalog['secrets'],
       'catalog' => CACHED_CATALOG,
     }
-    # Only when the task has something to say about which node group it read.
+    # Only when the task has something to say, such as which node group it read.
     output['warnings'] = warnings unless warnings.nil?
     allow_task('peadm::get_code_manager_config').with_targets([old_primary_host]).always_return(output)
   end
@@ -1416,7 +1416,7 @@ describe 'peadm::migrate' do
           stub_code_manager_config!({ 'r10k_remote' => remote }, [], notes)
           expect_install_pe_conf_data("#{prefix}r10k_remote" => remote)
           notes.each { |note| expect_out_message.with_params("Warning: #{note}") }
-          expect_out_message.with_params("Warning: migration finished. About how the old primary's PE Master node group was found: #{notes.join(' ')}")
+          expect_out_message.with_params("Warning: migration finished. About the old primary's Code Manager settings: #{notes.join(' ')}")
 
           expect(run_plan('peadm::migrate', base_params)).to be_ok
         end
@@ -1771,6 +1771,25 @@ describe 'peadm::migrate' do
         expect_out_message.with_params(
           'Warning: migration finished, but these Code Manager settings on the old primary were not carried across: ' \
           "#{prefix}code_manager_certname, #{secrets.last}, #{secrets.first}. Set them on the new primary.",
+        )
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      # The task treats a whole setting as a secret, so a credential in one
+      # repository's entry drops the entries of every repository.
+      it 'says what is lost when sources or git_repositories holds a secret' do
+        stub_full_flow!
+        stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: {}, secrets: ["#{cm}::sources", "#{cmg}::git_repositories"])
+        expect_out_message.with_params(
+          "Warning: #{cm}::sources is set on the old primary but holds a secret, so none of the repositories it lists is " \
+          'carried across, including those without a secret. Until it is set, Code Manager on the new primary deploys only ' \
+          'the repository in r10k_remote, if one is set. Set it on the new primary after the migration.',
+        )
+        expect_out_message.with_params(
+          "Warning: #{cmg}::git_repositories is set on the old primary but holds a secret, so the Git settings of none of the " \
+          'repositories it lists are carried across, including those without a secret, and Code Manager on the new primary ' \
+          'uses the global Git settings for them. Set it on the new primary after the migration.',
         )
 
         expect(run_plan('peadm::migrate', base_params)).to be_ok

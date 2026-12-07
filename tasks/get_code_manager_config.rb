@@ -26,11 +26,15 @@ require 'zlib'
 # always turns it on. Empty settings are left out.
 #
 # warnings: only when there are some, and only on success. What the task
-# decided that the operator may want to know about which node group it read:
+# decided that the operator may want to know: about which node group it read,
 # that it read a group that is not named PE Master, which of several groups it
 # used and which it did not, and that several groups could be the PE
-# Infrastructure group. Node group names and ids only. The same lines go to
-# stderr, which Bolt shows only with --stream, so peadm::migrate prints them.
+# Infrastructure group; and, with catalog, that the group's configuration data
+# for a Code Manager class had no effect because the catalog has Code Manager
+# off (see check_current). Node group names and ids, the catalog path, class
+# names and this node's certname only, never setting values. The same lines go
+# to stderr, which Bolt shows only with --stream, so peadm::migrate prints
+# them.
 #
 # With the catalog parameter true (peadm::migrate only), it also reads the
 # values that this node's last catalog used for the two Code Manager classes,
@@ -54,7 +58,8 @@ require 'zlib'
 #     environment it was compiled in.
 #
 # It fails if the cached catalog is older than the PE Master group's
-# configuration data for a setting it carries (see check_current).
+# configuration data for a setting it carries, or has Code Manager on where
+# the group has it off, or off where the group has it on (see check_current).
 #
 # not_carried then also names the catalog's settings that are named rather
 # than carried (NOT_CARRIED), and leaves out those the catalog carries, those
@@ -236,13 +241,13 @@ class GetCodeManagerConfig
 
     params = set(set(pe_master['classes'])[PROFILE])
     data = set(pe_master['config_data']).transform_values { |value| set(value) }
-    profile_data = data.fetch(PROFILE, {})
-    settings = profile_data.merge(params).slice(*CARRIED)
+    profile_settings = data.fetch(PROFILE, {}).merge(params)
+    settings = profile_settings.slice(*CARRIED)
     result = {
       '_sensitive' => { 'settings' => settings },
       'not_carried' => not_carried(params, data),
     }
-    add_catalog(result, settings, data, pe_master) if @catalog
+    add_catalog(result, settings, data, pe_master, profile_settings['code_manager_auto_configure']) if @catalog
     result['warnings'] = warnings unless warnings.empty?
     puts result.to_json
   rescue StandardError => e
@@ -300,13 +305,14 @@ class GetCodeManagerConfig
   private
 
   # Adds what the catalog says to the result (see the top of this file).
-  # data: the PE Master group's configuration data; pe_master: the group.
+  # data: the PE Master group's configuration data; pe_master: the group;
+  # group_on: the group's code_manager_auto_configure, if it sets it.
   # @step names what is being read, for an unexpected error.
-  def add_catalog(result, settings, data, pe_master)
+  def add_catalog(result, settings, data, pe_master, group_on)
     @step = [catalog_path, CATALOG_ERROR]
-    classes, sensitive, about = catalog_classes
-    check_current(classes, data)
-    found = from_catalog(classes, sensitive, settings)
+    catalog = catalog_classes
+    check_current(catalog, data, group_on)
+    found = from_catalog(catalog[:classes], catalog[:sensitive], settings)
     @step = ['the files the settings name', FILE_ERROR]
     refs = file_refs(found[:carried].merge(found[:secrets].compact))
     if settings.key?('r10k_private_key')
@@ -318,25 +324,46 @@ class GetCodeManagerConfig
     files = refs.reject { |setting, _where, _path, _kind| setting == "#{PROFILE}::r10k_private_key" }
     result['_sensitive']['key_files'] = files.each_with_object({}) { |(setting, _where, path), paths| (paths[setting] ||= []) << path }
     result['secrets'] = found[:secrets].keys.sort
-    result['catalog'] = about
+    result['catalog'] = catalog[:about]
     result['not_carried'] = (result['not_carried'] - found[:accounted] - result['secrets'] + found[:named]).uniq
   end
 
-  # Fails if the cached catalog is older than the PE Master group's
-  # configuration data: that data outranks Hiera data in the control repo and
-  # pe.conf, so where it sets one of the settings the catalog has, the catalog
-  # used its value, unless it was compiled before the data changed. Settings
-  # that the profile passes down are left out, since the profile's own value
-  # wins over the data.
-  def check_current(classes, data)
+  # Fails if the cached catalog is older than the PE Master group's settings.
+  # The group's configuration data outranks Hiera data in the control repo
+  # and pe.conf, so where it sets one of the settings the catalog has, the
+  # catalog used its value, unless it was compiled before the data changed.
+  # Settings that the profile passes down are left out, since the profile's
+  # own value wins over the data. group_on, the group's
+  # code_manager_auto_configure, must also match the catalog's when both are
+  # Booleans.
+  #
+  # When the catalog has Code Manager off, a class it does not have (PE then
+  # leaves out code_manager) is not compared: no Puppet run adds it while
+  # Code Manager stays off. not_carried names that class's data, and a note
+  # says why. If the group turned Code Manager on after the catalog was
+  # compiled, the check fails on code_manager_auto_configure instead. If
+  # Code Manager was turned on in Hiera data or pe.conf, a catalog compiled
+  # before that is not caught.
+  def check_current(catalog, data, group_on)
+    catalog_on = catalog[:code_manager_on]
+    skipped = (catalog_on == false) ? CODE_MANAGER_CLASSES - catalog[:present] : []
     old = CATALOG_SETTINGS.flat_map do |klass, defaults|
+      next [] if skipped.include?(klass)
       set_in_data = data.fetch(klass, {})
-      names = defaults.keys.select { |name| !passed_down(klass, name) && set_in_data.key?(name) && classes[klass][name] != set_in_data[name] }
+      names = defaults.keys.select { |name| !passed_down(klass, name) && set_in_data.key?(name) && catalog[:classes][klass][name] != set_in_data[name] }
       names.map { |name| "#{klass}::#{name}" }
     end
-    return if old.empty?
-    error!("The catalog cached at #{catalog_path} is older than the PE Master node group's configuration data, which has other values " \
-           "for: #{old.join(', ')}. Run Puppet on #{certname}, then try again.", CATALOG_OLD)
+    both_boolean = [group_on, catalog_on].all? { |on| [true, false].include?(on) }
+    old.unshift("#{PROFILE}::code_manager_auto_configure") if both_boolean && group_on != catalog_on
+    unless old.empty?
+      error!("The catalog cached at #{catalog_path} is older than the PE Master node group's settings, which have other values " \
+             "for: #{old.join(', ')}. Run Puppet on #{certname}, then try again.", CATALOG_OLD)
+    end
+    unused = skipped.reject { |klass| data.fetch(klass, {}).empty? }
+    return if unused.empty?
+    note("The catalog cached at #{catalog_path} has Code Manager off, so the PE Master node group's configuration data for " \
+         "#{unused.join(', ')} had no effect on #{certname}. It is listed as not carried across, not checked against the " \
+         'catalog: set it on the new primary only if you want it, since the migration turns Code Manager on.')
   end
 
   # Sorts the catalog's settings. classes: the parameters of the two Code
@@ -530,11 +557,18 @@ class GetCodeManagerConfig
     File.join(Puppet.settings[:client_datadir], 'catalog', "#{certname}.json")
   end
 
-  # The parameters of the two Code Manager classes in the cached catalog, by
-  # class; the names of those that are Sensitive, by class; and which catalog
-  # it is (its path, when it was cached, and its environment). Fails if there
-  # is no catalog for this node with the profile class, so that a missing
-  # catalog is not taken for no settings. Errors never quote the catalog.
+  # What the cached catalog says about Code Manager, in a Hash:
+  #   classes: the parameters of the two Code Manager classes, by class (none
+  #     for a class it does not have);
+  #   sensitive: the names of those that are Sensitive, by class;
+  #   present: which of the two classes it has;
+  #   code_manager_on: the profile's code_manager_auto_configure (nil if the
+  #     catalog does not have it);
+  #   about: which catalog it is (its path, when it was cached, and its
+  #     environment).
+  # Fails if there is no catalog for this node with the profile class, so
+  # that a missing catalog is not taken for no settings. Errors never quote
+  # the catalog.
   def catalog_classes
     catalog = JSON.parse(File.read(catalog_path))
     resources = catalog.is_a?(Hash) ? catalog['resources'] : nil
@@ -550,9 +584,13 @@ class GetCodeManagerConfig
     found = Hash[CODE_MANAGER_CLASSES.map { |klass| [klass, classes[klass] || {}] }]
     about = "#{catalog_path}, cached #{File.mtime(catalog_path).utc.strftime('%Y-%m-%dT%H:%M:%SZ')}, " \
             "compiled in the environment '#{printable(catalog['environment'])}'"
-    [found.transform_values { |resource| set(resource['parameters']) },
-     found.transform_values { |resource| Array(resource['sensitive_parameters']).map(&:to_s) },
-     about]
+    {
+      classes: found.transform_values { |resource| set(resource['parameters']) },
+      sensitive: found.transform_values { |resource| Array(resource['sensitive_parameters']).map(&:to_s) },
+      present: CODE_MANAGER_CLASSES.select { |klass| classes.key?(klass) },
+      code_manager_on: set(classes[PROFILE]['parameters'])['code_manager_auto_configure'],
+      about: about,
+    }
   rescue Errno::ENOENT
     catalog_missing!('does not exist')
   rescue SystemCallError => e
