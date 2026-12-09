@@ -2802,7 +2802,10 @@ The existing PE primary server that will be migrated from
 
 Data type: `Peadm::SingleTargetSpec`
 
-The new server that will become the PE primary server
+The new server that will become the PE primary server.
+Bolt must reach it by its certname: give the target that certname as its name, or set its
+certname var and also add the certname as its alias, spelled exactly as the certname (Bolt names are case-sensitive).
+The plan checks this before it connects to any host.
 
 ##### <a name="-peadm--migrate--upgrade_version"></a>`upgrade_version`
 
@@ -3047,7 +3050,9 @@ This should be the primary puppetserver for the puppet cluster
 
 Data type: `Enum['recovery', 'recovery-db', 'custom', 'migration']`
 
-Choose from `recovery`, `recovery-db`, `custom` and `migration`
+Choose from `recovery`, `recovery-db`, `custom` and `migration`.
+`migration` restores onto a new primary: the plan fails if the cluster configuration does not name the target (its certname) as the primary,
+or names it by a name Bolt does not resolve to the target.
 
 Default value: `'recovery'`
 

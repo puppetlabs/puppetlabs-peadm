@@ -208,6 +208,61 @@ describe 'peadm::migrate' do
     end
   end
 
+  # peadm::restore reaches the new primary by its certname and refuses a
+  # migration when Bolt does not resolve that certname to the new primary's
+  # target (PE-48713). Check it before anything is backed up or installed.
+  describe 'new primary target check' do
+    context 'when new_primary_host has a certname var that Bolt does not resolve to it' do
+      let(:inventory_data) do
+        { 'targets' => [{ 'name' => new_primary_host, 'vars' => { 'certname' => 'new.example.com' } }] }
+      end
+
+      it 'fails before it connects to any host' do
+        allow_out_message
+        expect_command('hostname').not_be_called
+        expect_task('peadm::get_peadm_config').not_be_called
+
+        result = run_plan('peadm::migrate', base_params)
+
+        expect(result).not_to be_ok
+        expect(result.value.kind).to eq('peadm/migration-target-mismatch')
+        expect(result.value.msg).to include(
+          'new_primary_host new_primary has the certname new.example.com, but Bolt does not reach new.example.com as that target.',
+        )
+      end
+    end
+
+    # Bolt looks names up case-sensitively, so the lowercase certname is not
+    # the mixed-case inventory target.
+    context 'when the certname differs from the inventory name only in case' do
+      let(:inventory_data) do
+        { 'targets' => [{ 'name' => 'New.example.com', 'vars' => { 'certname' => 'new.example.com' } }] }
+      end
+
+      it 'fails before it connects to any host' do
+        allow_out_message
+        expect_command('hostname').not_be_called
+
+        result = run_plan('peadm::migrate', base_params.merge('new_primary_host' => 'New.example.com'))
+
+        expect(result).not_to be_ok
+        expect(result.value.kind).to eq('peadm/migration-target-mismatch')
+        expect(result.value.details).to include('target' => 'New.example.com', 'certname' => 'new.example.com')
+      end
+    end
+
+    context 'when that certname is also an alias of new_primary_host' do
+      let(:inventory_data) do
+        { 'targets' => [{ 'name' => new_primary_host, 'alias' => ['new.example.com'], 'vars' => { 'certname' => 'new.example.com' } }] }
+      end
+
+      it 'carries on' do
+        stub_full_flow!
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+    end
+  end
+
   # --------------------------------------------------------------------
   # 2. upgrade_version gates both assert_supported_pe_version (top of the
   #    plan, lines ~35-38) and the final run_plan('peadm::upgrade', ...)

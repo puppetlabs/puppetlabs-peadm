@@ -7,7 +7,10 @@
 # @param old_primary_host
 #   The existing PE primary server that will be migrated from
 # @param new_primary_host
-#   The new server that will become the PE primary server
+#   The new server that will become the PE primary server.
+#   Bolt must reach it by its certname: give the target that certname as its name, or set its
+#   certname var and also add the certname as its alias, spelled exactly as the certname (Bolt names are case-sensitive).
+#   The plan checks this before it connects to any host.
 # @param upgrade_version
 #   Optional version to upgrade to after migration is complete
 # @param replica_host
@@ -118,6 +121,25 @@ plan peadm::migrate (
       $old_primary_host,
       $new_hosts,
   ].flatten)
+  # peadm::restore reaches the new primary by its certname, and refuses the
+  # migration when Bolt does not resolve that certname to the new primary's
+  # target (PE-48713). Check that here, before anything is backed up or
+  # installed. Compare the Targets: Bolt resolves names case-sensitively,
+  # while == on Strings ignores case.
+  $new_primary_target = get_target($new_primary_host)
+  $new_primary_certname = $new_primary_target.peadm::certname()
+  unless get_target($new_primary_certname) == $new_primary_target {
+# lint:ignore:strict_indent
+    fail_plan(@("MSG"/L), 'peadm/migration-target-mismatch', { 'target' => $new_primary_target.name, 'certname' => $new_primary_certname })
+      new_primary_host ${new_primary_target.name} has the certname ${new_primary_certname}, \
+      but Bolt does not reach ${new_primary_certname} as that target. \
+      peadm::restore reaches the new primary by its certname, so it would refuse the migration after the backup and the PE install. \
+      In the inventory, give the target that certname as its name, or also set the certname as its alias, \
+      spelled exactly as the certname (Bolt names are case-sensitive), then run the migration again.
+      |- MSG
+# lint:endignore
+  }
+
   run_command('hostname', $all_hosts)  # verify can connect to targets
 
   # verify the cluster we are migrating from is operational and is a supported architecture
@@ -192,9 +214,9 @@ plan peadm::migrate (
   # local copy, names the key's path.
   $old_primary_target = get_targets($old_primary_host)[0]
   # For messages: the hosts may be given as one-element lists, which would
-  # print with brackets.
+  # print with brackets. ($new_primary_certname is set by the check above.)
   $old_primary_name = $old_primary_target.peadm::certname()
-  $new_primary_name = get_targets($new_primary_host)[0].peadm::certname()
+  $new_primary_name = $new_primary_certname
   $old_primary_pe_conf = peadm::get_pe_conf($old_primary_target)
   $code_manager_types = {
     'r10k_remote'       => String[1],

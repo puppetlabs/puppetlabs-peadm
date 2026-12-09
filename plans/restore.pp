@@ -1,7 +1,9 @@
 # @summary Restore puppet primary configuration
 #
 # @param targets This should be the primary puppetserver for the puppet cluster
-# @param restore_type Choose from `recovery`, `recovery-db`, `custom` and `migration`
+# @param restore_type Choose from `recovery`, `recovery-db`, `custom` and `migration`.
+#   `migration` restores onto a new primary: the plan fails if the cluster configuration does not name the target (its certname) as the primary,
+#   or names it by a name Bolt does not resolve to the target.
 # @param restore A hash of custom restore options. With `restore_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
 #   (everything on); `recovery` and `migration` ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default(), and `recovery-db` restores only puppetdb
 # @param input_file The file containing the backup to restore from
@@ -71,6 +73,72 @@ plan peadm::restore (
   $error = getvar('cluster.error')
   if $error {
     fail_plan($error)
+  }
+
+  # A migration restore runs on a new primary, but the later steps run on the
+  # hosts the cluster configuration names, reaching the primary by its name
+  # there. A configuration loaded from the backup (when peadm::get_peadm_config
+  # fails on the target or returns no cluster parameters) normally names the
+  # old primary, and a stale one on the target can name another host. Before
+  # anything runs on the configured primary, refuse a configuration whose
+  # primary is not the target's certname (its certname var, or its name) or is
+  # a name Bolt does not resolve to the target. Only the primary is checked:
+  # the other hosts the configuration names are used as they are. The other
+  # restore types are expected to restore onto the primary the backup was taken
+  # from, which is what the fallback is for. (PE-48713)
+  if $restore_type == 'migration' {
+    $migration_target = get_target($targets)
+    $target_certname = $migration_target.peadm::certname()
+    $config_primary = getvar('cluster.params.primary_host')
+    $names_target = $config_primary == $target_certname
+    # Compare the Targets: Bolt resolves names case-sensitively, while == on Strings ignores case.
+    unless $names_target and get_target($config_primary) == $migration_target {
+      if $cluster_from_backup {
+        $config_failure = peadm::sanitize_log_text(
+          pick(getvar('_cluster._error.msg'), getvar('_cluster.error'), getvar('_cluster._output'), 'it returned no cluster parameters'),
+          300,
+        )
+        $config_text = "loaded from the backup, because peadm::get_peadm_config did not return one from ${target_certname} (${config_failure}),"
+        $config_origin = 'backup'
+      } else {
+        $config_text = "read from ${target_certname}"
+        $config_origin = 'target'
+      }
+# lint:ignore:strict_indent
+      # In the names-target case, the spelling the configuration uses is the one Bolt must find.
+      $fix_name = $names_target ? {
+        true    => $config_primary,
+        default => $target_certname,
+      }
+      $inventory_fix = @("FIX"/L)
+        The inventory target must have ${fix_name} as its name, or as its certname var with ${fix_name} also set as its alias, \
+        spelled exactly so (Bolt names are case-sensitive), so that Bolt reaches it by that name \
+        (with peadm::migrate, pass that target as new_primary_host).
+        |- FIX
+# lint:endignore
+      if $names_target {
+        $mismatch_text = "names ${config_primary} as the primary, which matches the target's certname ${target_certname}, but Bolt does not reach ${config_primary} as the target ${migration_target.name}."
+        $remedy = $inventory_fix
+      } else {
+        $mismatch_text = "names ${pick($config_primary, 'no host')} as the primary, not the target ${target_certname}."
+        # Read from the target, the configuration names the target's real PE
+        # certname, so a wrong certname var in the inventory is a likely cause.
+        $certname_var_hint = $cluster_from_backup ? {
+          true    => '',
+          default => " If ${pick($config_primary, 'no host')} is the target's PE certname, correct the target's certname var in the inventory instead.",
+        }
+        $remedy = "Make sure the target is a working primary (installed with peadm::install, or converted with peadm::convert) whose peadm::get_peadm_config names it as the primary.${certname_var_hint} ${inventory_fix}"
+      }
+# lint:ignore:strict_indent
+      fail_plan(@("MSG"/L), 'peadm/migration-target-mismatch', { 'config_primary' => $config_primary, 'target' => $migration_target.name, 'certname' => $target_certname, 'config_source' => $config_origin })
+        restore_type=migration: the cluster configuration ${config_text} ${mismatch_text} \
+        The restore stopped before it ran anything on another host. \
+        The backup ${input_file} and its unpacked copy ${recovery_directory} on ${migration_target.name} hold PE secrets; \
+        delete them if you do not run the restore again. \
+        ${remedy}
+        |- MSG
+# lint:endignore
+    }
   }
 
   $arch = peadm::assert_supported_architecture(
