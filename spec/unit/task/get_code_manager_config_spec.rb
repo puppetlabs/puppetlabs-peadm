@@ -717,9 +717,14 @@ describe GetCodeManagerConfig do
       stub_groups(pe_master)
       expect(File).to receive(:read).with(catalog_path).and_raise(Errno::ENOENT, catalog_path)
       task = described_class.new(described_class.params_from('{"catalog":true,"_task":"peadm::get_code_manager_config"}'))
-      allow(STDOUT).to receive(:puts)
+      allow(task).to receive_messages(read_known_hosts: nil, confd_files: {})
+      allow(task).to receive(:warn)
+      output = []
+      allow(STDOUT).to receive(:puts) { |text| output << text }
 
-      expect { task.execute! }.to raise_error(SystemExit)
+      task.execute!
+
+      expect(JSON.parse(output.first)).to include('catalog' => nil)
     end
 
     it 'fails with the _error JSON when stdin is not JSON' do
@@ -847,7 +852,8 @@ describe GetCodeManagerConfig do
       # agent's default run interval and environment, no SSH host keys file and
       # nothing in Puppet Server's conf.d. The examples that test these change
       # them.
-      allow(task).to receive_messages(file_problem: nil, now: Time.utc(2026, 12, 4, 5, 40, 0), read_known_hosts: nil, confd_files: {})
+      allow(task).to receive_messages(now: Time.utc(2026, 12, 4, 5, 40, 0), read_known_hosts: nil, confd_files: {})
+      allow(task).to receive(:check_file).and_return(note: nil)
       allow(task).to receive(:agent_setting).with(:runinterval).and_return(1800)
       allow(task).to receive(:agent_setting).with(:environment).and_return('production')
     end
@@ -884,6 +890,19 @@ describe GetCodeManagerConfig do
       expect(Net::HTTP).not_to receive(:new).with('primary.example.com', 8081)
 
       expect(result['_sensitive']['catalog_settings']).to eq("#{code_manager}::sources" => sources)
+    end
+
+    # The task may run with a locale that is not UTF-8 (LANG=C under Bolt).
+    it 'parses the catalog as UTF-8, whatever the locale' do
+      stub_catalog(cm: { 'sources' => { 'contrôle' => { 'remote' => 'git@git.example.com:c.git' } } })
+      text = File.read(catalog_path).dup.force_encoding(Encoding::US_ASCII)
+      allow(File).to receive(:read).with(catalog_path).and_return(text)
+      allow(JSON).to receive(:parse).and_call_original
+      expect(JSON).to receive(:parse).with(satisfy { |json| json.include?('"resources"') && json.encoding == Encoding::UTF_8 }).and_call_original
+
+      output = result
+      expect(output).not_to have_key('warnings')
+      expect(output['_sensitive']['catalog_settings']).to eq("#{code_manager}::sources" => { 'contrôle' => { 'remote' => 'git@git.example.com:c.git' } })
     end
 
     it 'carries nothing when only what PE always has is in the catalog' do
@@ -1115,8 +1134,8 @@ describe GetCodeManagerConfig do
 
     it 'checks private keys and OAuth token files as their kind' do
       stub_catalog(cmg: { 'git_private_key' => '/keys/global.rsa', 'git_oauth_token' => '/tokens/global' })
-      expect(task).to receive(:file_problem).with('/keys/global.rsa', :key).and_return(nil)
-      expect(task).to receive(:file_problem).with('/tokens/global', :token).and_return(nil)
+      expect(task).to receive(:check_file).with('/keys/global.rsa', :key).and_return(note: nil)
+      expect(task).to receive(:check_file).with('/tokens/global', :token).and_return(note: nil)
 
       result
     end
@@ -1693,121 +1712,208 @@ describe GetCodeManagerConfig do
     end
 
     describe 'checking the files' do
-      let(:dir) { Dir.mktmpdir('pe45912-files') }
-      let(:pe_puppet) { Struct.new(:uid, :gid).new(Process.uid, Process.gid) }
+      # Without symbolic links in it (on macOS, /var is one), so that only the
+      # examples' own links are found.
+      let(:dir) { File.realpath(Dir.mktmpdir('pe45912-files')) }
       # Files are written 0600, as keys and tokens are kept.
       let(:key) { write(File.join(dir, 'id.rsa'), "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n-----END OPENSSH PRIVATE KEY-----\n") }
 
-      def write(path, content)
+      def write(path, content, mode = 0o600)
         File.write(path, content)
-        File.chmod(0o600, path)
+        File.chmod(mode, path)
         path
       end
 
+      # What the task notes about a file that it copies all the same.
+      def mode_note(what, path, where, notes)
+        "The #{what} #{path} named by #{where} on primary.example.com #{notes}. It is copied all the same, to a regular file with mode 0600 " \
+          'at the same path on the new primary, which the migration gives to pe-puppet after the install.'
+      end
+
+      def link_problem(target)
+        "it is a symbolic link to #{target}: name that file in the setting instead."
+      end
+
       before(:each) do
-        allow(task).to receive(:file_problem).and_call_original
-        allow(Etc).to receive(:getpwnam).with('pe-puppet').and_return(pe_puppet)
+        allow(task).to receive(:check_file).and_call_original
+        # read_as_pe_puppet needs root to become pe-puppet, so it is stubbed to read as this user (see 'read_as_pe_puppet').
+        # Binary, as the pipe is read. (File.read is stubbed for the certificate files.)
+        allow(task).to receive(:read_as_pe_puppet) { |path, _stat| [File.binread(path), nil] }
       end
       after(:each) { FileUtils.rm_rf(dir) }
 
       it 'accepts a private key and a token file' do
-        token = File.join(dir, 'token').tap { |path| File.write(path, "ghp_SECRET-x.y~z+/\n", perm: 0o600) }
+        token = write(File.join(dir, 'token'), "ghp_SECRET-x.y~z+/\n")
         stub_catalog(cmg: { 'git_private_key' => key, 'git_oauth_token' => token })
 
-        expect(result['_sensitive']['key_files']).to eq("#{code_management}::git_private_key" => [key], "#{code_management}::git_oauth_token" => [token])
+        output = result
+        expect(output['_sensitive']['key_files']).to eq("#{code_management}::git_private_key" => [key], "#{code_management}::git_oauth_token" => [token])
+        expect(output).not_to have_key('warnings')
+      end
+
+      it 'accepts a path with an empty segment' do
+        key
+        stub_catalog(cmg: { 'git_private_key' => "#{dir}//id.rsa" })
+
+        expect(result).not_to have_key('warnings')
       end
 
       {
-        'a directory' => [->(dir) { dir }, 'it is not a regular file'],
-        'a missing file' => [->(dir) { File.join(dir, 'missing.rsa') }, 'No such file or directory'],
-        'a symbolic link to a key' => [->(dir) { File.join(dir, 'link.rsa').tap { |path| File.symlink(File.join(dir, 'id.rsa'), path) } }, 'it is a symbolic link'],
+        'a directory' => [->(dir) { dir }, 'it is not a regular file.'],
+        'a missing file' => [->(dir) { File.join(dir, 'missing.rsa') }, 'No such file or directory.'],
+        'a symbolic link to a missing file' => [->(dir) { File.join(dir, 'link.rsa').tap { |path| File.symlink(File.join(dir, 'missing.rsa'), path) } },
+                                                'it is a symbolic link to a file that does not exist.'],
+        'an empty file, as files in /proc look' => [->(dir) { File.join(dir, 'empty').tap { |path| File.write(path, '', perm: 0o600) } }, 'it is empty.'],
         'a file that is not a private key' => [->(dir) { File.join(dir, 'shadow').tap { |path| File.write(path, "root:SECRET:19000::::::\n", perm: 0o600) } },
-                                               'its first line is not a -----BEGIN ... PRIVATE KEY----- line'],
+                                               'its first line is not a -----BEGIN ... PRIVATE KEY----- line.'],
         'a certificate' => [->(dir) { File.join(dir, 'ca.pem').tap { |path| File.write(path, "-----BEGIN CERTIFICATE-----\nSECRET\n", perm: 0o600) } },
-                            'its first line is not a -----BEGIN ... PRIVATE KEY----- line'],
+                            'its first line is not a -----BEGIN ... PRIVATE KEY----- line.'],
         'a comment that names a key' => [->(dir) { File.join(dir, 'note').tap { |path| File.write(path, "# not -----BEGIN RSA PRIVATE KEY-----\n", perm: 0o600) } },
-                                         'its first line is not a -----BEGIN ... PRIVATE KEY----- line'],
+                                         'its first line is not a -----BEGIN ... PRIVATE KEY----- line.'],
         'a file that is too big for a key' => [->(dir) { File.join(dir, 'big').tap { |path| File.write(path, "-----BEGIN RSA PRIVATE KEY-----\n#{'A' * 70_000}", perm: 0o600) } },
-                                               'it is larger than 65536 bytes'],
+                                               'it is larger than 65536 bytes.'],
       }.each do |what, (path_for, problem)|
         it "fails, naming the setting and the path but not the contents, for #{what}" do
-          key # the symbolic link points at it
+          key # the first entry names it
           path = path_for.call(dir)
           stub_catalog(cmg: { 'git_repositories' => [{ 'remote' => 'git@a.example.com:a.git', 'private-key' => key }, { 'remote' => 'r', 'private-key' => path }] })
 
           msg = expect_error(["These files that Code Manager settings name on primary.example.com are not ones to copy: the private key file #{path} " \
-                              "named by #{code_management}::git_repositories[1] private-key: #{problem}. "], 'peadm/invalid-key-file')
+                              "named by #{code_management}::git_repositories[1] private-key: #{problem} "], 'peadm/invalid-key-file')
           expect(msg).not_to include('SECRET', "#{dir}/id.rsa:")
           expect(msg).to include('then Puppet must run on primary.example.com')
         end
       end
 
-      context 'when pe-puppet is neither the owner nor in the group' do
-        let(:pe_puppet) { Struct.new(:uid, :gid).new(Process.uid + 1, Process.gid + 1) }
+      # migrate copies the file by its path later, and with Bolt's run-as that
+      # copies a link itself.
+      it 'fails for a symbolic link, naming the file it links to' do
+        link = File.join(dir, 'link.rsa').tap { |path| File.symlink(key, path) }
+        stub_catalog(cmg: { 'git_private_key' => link })
 
-        it 'fails for a file that only its owner and group can read' do
-          File.chmod(0o640, key)
-          allow(Etc).to receive(:getgrgid).with(Process.gid).and_return(Struct.new(:mem).new(['someone']))
+        expect_error(["the private key file #{link} named by #{code_management}::git_private_key: #{link_problem(key)}"], 'peadm/invalid-key-file')
+      end
+
+      # As before PE-49231, when such a directory was not checked at all.
+      it 'accepts a path through a symbolic link to a directory, which pe-puppet reads through too' do
+        linked_dir = File.join(dir, 'ssh').tap { |path| File.symlink(dir, path) }
+        key
+        stub_catalog(cmg: { 'git_private_key' => File.join(linked_dir, 'id.rsa') })
+
+        expect(result).not_to have_key('warnings')
+      end
+
+      it 'does not print the file a symbolic link leads to when its path has a control character' do
+        odd = File.join(dir, "odd\eSECRET").tap { |path| Dir.mkdir(path) }
+        write(File.join(odd, 'id.rsa'), "-----BEGIN OPENSSH PRIVATE KEY-----\n")
+        link = File.join(dir, 'link.rsa').tap { |path| File.symlink(File.join(odd, 'id.rsa'), path) }
+        stub_catalog(cmg: { 'git_private_key' => link })
+
+        msg = expect_error(["named by #{code_management}::git_private_key: #{link_problem('a file whose path is not printed')}"], 'peadm/invalid-key-file')
+        expect(msg).not_to include('SECRET')
+      end
+
+      it 'does not print the file a symbolic link links to when its path is not valid text' do
+        link = File.join(dir, 'link.rsa').tap { |path| File.symlink(key, path) }
+        allow(File).to receive(:realpath).with(link).and_return("/keys/\xFFSECRET".dup.force_encoding(Encoding::UTF_8))
+        stub_catalog(cmg: { 'git_private_key' => link })
+
+        msg = expect_error(["named by #{code_management}::git_private_key: #{link_problem('a file whose path is not printed')}"], 'peadm/invalid-key-file')
+        expect(msg).not_to include('SECRET')
+      end
+
+      # Such as an SSH host key named by mistake.
+      it 'fails for a file that pe-puppet cannot read' do
+        allow(task).to receive(:read_as_pe_puppet).with(key, anything).and_return([nil, 'pe-puppet, which Code Manager runs as, cannot read it'])
+        stub_catalog(cmg: { 'git_private_key' => key })
+
+        expect_error(["the private key file #{key} named by #{code_management}::git_private_key: pe-puppet, which Code Manager runs as, cannot read it."],
+                     'peadm/invalid-key-file')
+      end
+
+      it 'says that a file that could not be checked may be fine' do
+        allow(task).to receive(:read_as_pe_puppet).with(key, anything)
+                                                  .and_return([nil, 'could not check that pe-puppet, which Code Manager runs as, can read it (Errno::EAGAIN)'])
+        stub_catalog(cmg: { 'git_private_key' => key })
+
+        msg = expect_error(["#{code_management}::git_private_key: could not check that pe-puppet, which Code Manager runs as, can read it (Errno::EAGAIN)."],
+                           'peadm/invalid-key-file')
+        expect(msg).to end_with('A file that could not be checked may be fine: fix the cause, then try again.')
+      end
+
+      it 'reads the file as pe-puppet, with what lstat gave for it' do
+        stub_catalog(cmg: { 'git_private_key' => key })
+        expect(task).to receive(:read_as_pe_puppet).with(key, having_attributes(ino: File.lstat(key).ino)).and_return([File.binread(key), nil])
+
+        result
+      end
+
+      {
+        0o646 => 'can be read and written by any user',
+        0o644 => 'can be read by any user',
+        0o602 => 'can be written by any user',
+      }.each do |mode, note|
+        it "copies a private key with mode #{'%04o' % mode}, and says it #{note}" do
+          File.chmod(mode, key)
           stub_catalog(cmg: { 'git_private_key' => key })
 
-          expect_error(["the private key file #{key} named by #{code_management}::git_private_key: by its owner, group and mode, pe-puppet, " \
-                        'which Code Manager runs as, cannot read it.'], 'peadm/invalid-key-file')
-        end
-
-        it 'accepts a file that pe-puppet reads through its own group' do
-          File.chmod(0o640, key)
-          allow(Etc).to receive(:getpwnam).with('pe-puppet').and_return(Struct.new(:uid, :gid).new(Process.uid + 1, File.stat(key).gid))
-          stub_catalog(cmg: { 'git_private_key' => key })
-
-          expect(result['_sensitive']['key_files']).to eq("#{code_management}::git_private_key" => [key])
-        end
-
-        it 'accepts a file that pe-puppet reads through a group it is a member of' do
-          File.chmod(0o640, key)
-          allow(Etc).to receive(:getgrgid).with(Process.gid).and_return(Struct.new(:mem).new(['pe-puppet']))
-          stub_catalog(cmg: { 'git_private_key' => key })
-
-          expect(result['_sensitive']['key_files']).to eq("#{code_management}::git_private_key" => [key])
+          output = result
+          expect(output['_sensitive']['key_files']).to eq("#{code_management}::git_private_key" => [key])
+          expect(output['warnings']).to eq([mode_note('private key file', key, "#{code_management}::git_private_key", note)])
         end
       end
 
-      it 'fails for a file that any user can read, such as /etc/passwd named as a token file' do
-        token = File.join(dir, 'passwd').tap { |path| File.write(path, "root\n", perm: 0o600) }
-        File.chmod(0o644, token)
+      it 'accepts a key of the largest size, and no larger' do
+        largest = write(File.join(dir, 'largest.rsa'), "-----BEGIN RSA PRIVATE KEY-----\n".ljust(65_536, 'A'))
+        larger = write(File.join(dir, 'larger.rsa'), "-----BEGIN RSA PRIVATE KEY-----\n".ljust(65_537, 'A'))
+        stub_catalog(cmg: { 'git_repositories' => [{ 'remote' => 'r', 'private-key' => largest }, { 'remote' => 's', 'private-key' => larger }] })
+
+        msg = expect_error(["the private key file #{larger} named by #{code_management}::git_repositories[1] private-key: it is larger than 65536 bytes."],
+                           'peadm/invalid-key-file')
+        expect(msg).not_to include(largest)
+      end
+
+      # An OAuth token file never needs to be, and a one-line system file such
+      # as /etc/hostname or /etc/machine-id looks like one.
+      it 'fails for a token file that any user can read, such as /etc/hostname named by mistake' do
+        token = write(File.join(dir, 'hostname'), "old-primary.example.com\n", 0o644)
         stub_catalog(cmg: { 'git_oauth_token' => token })
 
-        expect_error(["the OAuth token file #{token} named by #{code_management}::git_oauth_token: any user can read or write it."], 'peadm/invalid-key-file')
+        expect_error(["the OAuth token file #{token} named by #{code_management}::git_oauth_token: any user can read it."], 'peadm/invalid-key-file')
       end
 
-      it 'fails for a file that pe-puppet owns but cannot read' do
-        File.chmod(0o040, key)
-        stub_catalog(cmg: { 'git_private_key' => key })
+      it 'copies a token file that any user can write but not read, and says so' do
+        token = write(File.join(dir, 'token'), "ghp_SECRET\n", 0o602)
+        stub_catalog(cmg: { 'git_oauth_token' => token })
 
-        expect_error(["the private key file #{key} named by #{code_management}::git_private_key: by its owner, group and mode, pe-puppet, " \
-                      'which Code Manager runs as, cannot read it.'], 'peadm/invalid-key-file')
+        expect(result['warnings']).to eq([mode_note('OAuth token file', token, "#{code_management}::git_oauth_token", 'can be written by any user')])
       end
 
-      it 'fails, naming the error but not the path twice, when the file cannot be opened' do
-        stub_catalog(cmg: { 'git_private_key' => key })
-        allow(File).to receive(:open).and_call_original
-        allow(File).to receive(:open).with(key, anything).and_raise(Errno::EACCES, key)
+      it 'says so once for a file that several settings name' do
+        File.chmod(0o644, key)
+        stub_groups(pe_master(classes: profile('r10k_private_key' => key)))
+        stub_catalog(cmg: { 'git_repositories' => [{ 'remote' => 'r', 'private-key' => key }] })
 
-        expect_error(["the private key file #{key} named by #{code_management}::git_private_key: Permission denied."], 'peadm/invalid-key-file')
+        expect(result['warnings']).to eq([mode_note('private key file', key, "#{code_management}::git_repositories[0] private-key",
+                                                    'can be read by any user')])
       end
 
-      it 'fails for an OAuth token file that is a symbolic link' do
-        link = File.join(dir, 'token-link').tap { |path| File.symlink(key, path) }
-        stub_catalog(cmg: { 'git_oauth_token' => link })
+      it 'lists a file that is not one to copy for each setting that names it' do
+        not_a_key = write(File.join(dir, 'not-a-key'), "SECRET\n")
+        stub_catalog(cmg: { 'git_private_key' => not_a_key, 'git_repositories' => [{ 'remote' => 'r', 'private-key' => not_a_key }] })
 
-        expect_error(["the OAuth token file #{link} named by #{code_management}::git_oauth_token: it is a symbolic link."], 'peadm/invalid-key-file')
+        expect_error(["named by #{code_management}::git_repositories[0] private-key: its first line is not a -----BEGIN ... PRIVATE KEY----- line; " \
+                      "the private key file #{not_a_key} named by #{code_management}::git_private_key: its first line is not"], 'peadm/invalid-key-file')
       end
 
       {
         'a key' => "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n-----END OPENSSH PRIVATE KEY-----\n",
         'text with spaces' => "root:x:0:0:root SECRET:/root:/bin/bash\n",
         'several lines' => "SECRET\nSECRET\n",
-        'nothing' => "\n",
+        'nothing but a newline' => "\n",
         'characters a token does not have' => "SECRET;rm -rf\n",
+        'a byte that is not text' => "ghp_SECRET\xFF\n".b,
+        'a byte order mark' => "\xEF\xBB\xBFghp_SECRET\n".b,
       }.each do |what, content|
         it "fails for an OAuth token file that holds #{what}, without its content" do
           token = File.join(dir, 'token').tap { |path| File.write(path, content, perm: 0o600) }
@@ -1857,46 +1963,256 @@ describe GetCodeManagerConfig do
       end
     end
 
-    describe 'errors' do
-      it 'fails when no catalog is cached for this node, saying to run Puppet' do
-        allow(File).to receive(:read).with(catalog_path).and_raise(Errno::ENOENT, catalog_path)
+    # The child really forks here, but read_in_child is stubbed: 'read_in_child'
+    # below tests it in this process, with only becoming pe-puppet (which needs
+    # root) stubbed.
+    describe 'read_as_pe_puppet' do
+      let(:pe_puppet) { Struct.new(:uid, :gid).new(990, 990) }
+      let(:stat) { File.lstat(__FILE__) }
 
-        expect_error(["The catalog that this node's agent cached, #{catalog_path}, does not exist. Run Puppet on primary.example.com, then try again."],
-                     'peadm/catalog-missing')
+      # A broken pipe or child would otherwise hang the suite rather than fail.
+      around(:each) { |example| Timeout.timeout(20) { example.run } }
+
+      before(:each) do
+        allow(Etc).to receive(:getpwnam).with('pe-puppet').and_return(pe_puppet)
       end
 
-      it 'fails when the cached catalog has no profile class' do
-        stub_catalog(profile_class: false)
+      it 'returns what the child read, as binary' do
+        allow(task).to receive(:read_in_child) do |_user, _path, _stat, writer|
+          writer.write("ghp_\xFF".b)
+          0
+        end
 
-        expect_error(["#{catalog_path}, has no puppet_enterprise::profile::master class."], 'peadm/catalog-missing')
+        content, problem = task.send(:read_as_pe_puppet, '/k.rsa', stat)
+        expect([content, problem]).to eq(["ghp_\xFF".b, nil])
+        expect(content.encoding).to eq(Encoding::ASCII_8BIT)
       end
 
-      it 'fails when the cached catalog is for another node' do
-        stub_catalog(name: 'other.example.com')
+      {
+        10 => 'pe-puppet, which Code Manager runs as, cannot read it',
+        11 => 'it changed while it was being checked: try again',
+        12 => 'could not check that pe-puppet, which Code Manager runs as, can read it: the check could not run as pe-puppet (the task must run as root)',
+        13 => 'could not check that pe-puppet, which Code Manager runs as, can read it',
+        1 => 'could not check that pe-puppet, which Code Manager runs as, can read it',
+      }.each do |status, problem|
+        it "says why when the child ends with #{status}" do
+          allow(task).to receive(:read_in_child).and_return(status)
 
-        expect_error(["The catalog cached at #{catalog_path} is not for primary.example.com."], 'peadm/catalog-unreadable')
-      end
-
-      it 'fails, without its content, when the cached catalog is not JSON' do
-        allow(File).to receive(:read).with(catalog_path).and_return('{"resources": [git@SECRET')
-
-        msg = expect_error(["The catalog cached at #{catalog_path} is not JSON."], 'peadm/catalog-unreadable')
-        expect(msg).not_to include('SECRET')
-      end
-
-      [{ 'name' => 'primary.example.com' }, ['SECRET'], { 'name' => 'primary.example.com', 'resources' => ['SECRET'] }].each do |catalog|
-        it "fails, without its content, when the cached catalog is not a catalog (#{catalog.class})" do
-          allow(File).to receive(:read).with(catalog_path).and_return(catalog.to_json)
-
-          msg = expect_error(["The catalog cached at #{catalog_path} is not a Puppet catalog"], 'peadm/catalog-unreadable')
-          expect(msg).not_to include('SECRET')
+          expect(task.send(:read_as_pe_puppet, '/k.rsa', stat)).to eq([nil, problem])
         end
       end
 
+      it 'ends the child with 13 for any exception, without its exit handling' do
+        marker = File.join(Dir.mktmpdir('pe45912-exit'), 'at_exit-ran')
+        allow(task).to receive(:read_in_child) do
+          # In the child: an exit handler that must not run.
+          at_exit { File.write(marker, 'ran') }
+          raise 'unexpected'
+        end
+
+        expect(task.send(:read_as_pe_puppet, '/k.rsa', stat)).to eq([nil, 'could not check that pe-puppet, which Code Manager runs as, can read it'])
+        expect(File.exist?(marker)).to be(false)
+      ensure
+        FileUtils.rm_rf(File.dirname(marker))
+      end
+
+      it 'says the file could not be checked when the child is killed' do
+        allow(task).to receive(:read_in_child).and_raise(Interrupt)
+
+        expect(task.send(:read_as_pe_puppet, '/k.rsa', stat)).to eq([nil, 'could not check that pe-puppet, which Code Manager runs as, can read it'])
+      end
+
+      it 'says so when there is no pe-puppet user' do
+        allow(Etc).to receive(:getpwnam).with('pe-puppet').and_raise(ArgumentError, "can't find user for pe-puppet")
+        expect(Process).not_to receive(:fork)
+
+        expect(task.send(:read_as_pe_puppet, '/k.rsa', stat)).to eq([nil, 'could not check that pe-puppet, which Code Manager runs as, can read it: ' \
+                                                                          'there is no pe-puppet user'])
+      end
+
+      it 'says so when the child cannot be started' do
+        allow(Process).to receive(:fork).and_raise(Errno::EAGAIN)
+
+        expect(task.send(:read_as_pe_puppet, '/k.rsa', stat)).to eq([nil, 'could not check that pe-puppet, which Code Manager runs as, can read it ' \
+                                                                          '(Errno::EAGAIN)'])
+      end
+    end
+
+    describe 'read_in_child' do
+      let(:dir) { File.realpath(Dir.mktmpdir('pe45912-child')) }
+      let(:key) { File.join(dir, 'id.rsa').tap { |path| File.write(path, "-----BEGIN OPENSSH PRIVATE KEY-----\n", perm: 0o600) } }
+      let(:pe_puppet) { Struct.new(:uid, :gid).new(990, 991) }
+      let(:pipe) { IO.pipe }
+
+      def child(path, stat)
+        status = task.send(:read_in_child, pe_puppet, path, stat, pipe[1])
+        pipe[1].close
+        [status, pipe[0].read]
+      end
+
+      before(:each) do
+        allow(Process).to receive(:initgroups)
+        allow(Process::GID).to receive(:change_privilege)
+        allow(Process::UID).to receive(:change_privilege)
+        allow(Process).to receive(:euid).and_return(990)
+      end
+      after(:each) do
+        pipe.each { |io| io.close unless io.closed? }
+        FileUtils.rm_rf(dir)
+      end
+
+      it 'becomes pe-puppet, groups first, then reads the file into the pipe' do
+        expect(Process).to receive(:initgroups).with('pe-puppet', 991).ordered
+        expect(Process::GID).to receive(:change_privilege).with(991).ordered
+        expect(Process::UID).to receive(:change_privilege).with(990).ordered
+
+        expect(child(key, File.lstat(key))).to eq([0, "-----BEGIN OPENSSH PRIVATE KEY-----\n"])
+      end
+
+      it 'reads nothing when it cannot become pe-puppet' do
+        allow(Process::UID).to receive(:change_privilege).and_raise(Errno::EPERM)
+        expect(File).not_to receive(:open)
+
+        expect(child(key, File.lstat(key))).to eq([12, ''])
+      end
+
+      it 'reads nothing when it is still root, as with a pe-puppet user of uid 0' do
+        allow(Process).to receive(:euid).and_return(0)
+        expect(File).not_to receive(:open)
+
+        expect(child(key, File.lstat(key))).to eq([12, ''])
+      end
+
+      it 'says it was denied when pe-puppet cannot open the file' do
+        allow(File).to receive(:open).and_call_original
+        allow(File).to receive(:open).with(key, anything).and_raise(Errno::EACCES)
+
+        expect(child(key, File.lstat(key))).to eq([10, ''])
+      end
+
+      it 'says the file changed when another file is in its place' do
+        other = File.join(dir, 'other.rsa').tap { |path| File.write(path, "-----BEGIN OPENSSH PRIVATE KEY-----\n", perm: 0o600) }
+
+        expect(child(key, File.lstat(other))).to eq([11, ''])
+      end
+
+      it 'says the file changed when a symbolic link is in its place, without following it' do
+        link = File.join(dir, 'link.rsa').tap { |path| File.symlink(key, path) }
+
+        expect(child(link, File.lstat(key))).to eq([11, ''])
+      end
+
+      it 'says the file changed when it has been removed' do
+        expect(child(File.join(dir, 'gone.rsa'), File.lstat(key))).to eq([11, ''])
+      end
+
+      it 'says the file changed when it is on another device' do
+        other_device = instance_double(File::Stat, dev: File.lstat(key).dev + 1, ino: File.lstat(key).ino)
+
+        expect(child(key, other_device)).to eq([11, ''])
+      end
+
+      it 'says it was denied when opening the file is not permitted' do
+        allow(File).to receive(:open).and_call_original
+        allow(File).to receive(:open).with(key, anything).and_raise(Errno::EPERM)
+
+        expect(child(key, File.lstat(key))).to eq([10, ''])
+      end
+
+      it 'sends at most the largest size' do
+        File.write(key, 'A' * 70_000)
+
+        expect(child(key, File.lstat(key))[1].bytesize).to eq(65_536)
+      end
+    end
+
+    # A migration that may not need the catalog, such as one
+    # with its Code Manager settings in the PE Master group's r10k settings
+    # only, is not stopped because the agent's cache was cleared. The task
+    # says why; peadm::migrate says what that leaves out.
+    describe 'without a cached catalog that it can use' do
+      def unavailable_note(why)
+        "The catalog that this node's agent cached, #{catalog_path}, #{why}, so the Code Manager settings that it used were not read."
+      end
+
+      it "says so, and returns the PE Master group's settings only, when no catalog is cached for this node" do
+        stub_groups(pe_master(classes: profile(carried), config_data: { code_manager => { 'deploy_pool_size' => 4 } }))
+        allow(File).to receive(:read).with(catalog_path).and_raise(Errno::ENOENT, catalog_path)
+
+        expect(result).to eq(
+          '_sensitive' => { 'settings' => carried, 'catalog_settings' => {}, 'key_files' => {} },
+          'not_carried' => ["#{code_manager}::deploy_pool_size"],
+          'secrets' => [],
+          'secret_entries' => {},
+          'known_hosts_file' => { 'entries' => [], 'hashed' => 0 },
+          'catalog' => nil,
+          'warnings' => [unavailable_note('does not exist')],
+        )
+      end
+
+      # Each stub runs in the example (instance_exec).
+      {
+        'has no profile class' => [-> { stub_catalog(profile_class: false) }, 'has no puppet_enterprise::profile::master class'],
+        'is for another node' => [-> { stub_catalog(name: 'other.example.com') }, 'is not for primary.example.com'],
+        'is not JSON' => [-> { allow(File).to receive(:read).with(catalog_path).and_return('{"resources": [git@SECRET') }, 'is not JSON'],
+        'is a JSON object without resources' => [-> { allow(File).to receive(:read).with(catalog_path).and_return('{"name": "SECRET"}') },
+                                                 'is not a Puppet catalog (it has no list of resources)'],
+        'is a JSON list' => [-> { allow(File).to receive(:read).with(catalog_path).and_return('["SECRET"]') },
+                             'is not a Puppet catalog (it has no list of resources)'],
+        'has resources that are not objects' => [-> { allow(File).to receive(:read).with(catalog_path).and_return('{"name": "primary.example.com", "resources": ["SECRET"]}') },
+                                                 'is not a Puppet catalog (it has no list of resources)'],
+      }.each do |what, (stub, why)|
+        it "says why, without quoting the catalog, when the cached catalog #{what}" do
+          instance_exec(&stub)
+
+          output = result
+          expect(output['warnings']).to eq([unavailable_note(why)])
+          expect(output['catalog']).to be_nil
+          expect(output['_sensitive']['catalog_settings']).to eq({})
+          expect(output.to_json).not_to include('SECRET')
+        end
+      end
+
+      it "still checks the PE Master group's deploy key" do
+        stub_groups(pe_master(classes: profile(carried)))
+        allow(File).to receive(:read).with(catalog_path).and_raise(Errno::ENOENT, catalog_path)
+        allow(task).to receive(:check_file).with(carried['r10k_private_key'], :key).and_return(problem: 'its first line is not a -----BEGIN ... PRIVATE KEY----- line')
+
+        expect_error(["the private key file #{carried['r10k_private_key']} named by #{profile_name}::r10k_private_key in the PE Master node group"],
+                     'peadm/invalid-key-file')
+      end
+
+      it 'still lists the SSH host keys file' do
+        allow(File).to receive(:read).with(catalog_path).and_raise(Errno::ENOENT, catalog_path)
+        allow(task).to receive(:read_known_hosts).and_return("github.com ssh-ed25519 AAAAC3NzaKEY\n")
+
+        expect(result['known_hosts_file']).to eq('entries' => [{ 'hosts' => ['github.com'], 'type' => 'ssh-ed25519' }], 'hashed' => 0)
+      end
+
+      it "still checks Puppet Server's conf.d" do
+        allow(File).to receive(:read).with(catalog_path).and_raise(Errno::ENOENT, catalog_path)
+        allow(task).to receive(:confd_files).and_return('/etc/puppetlabs/puppetserver/conf.d/zz-code-manager.conf' => "code-manager: {\n")
+
+        expect(result['warnings'].last).to start_with('These files in /etc/puppetlabs/puppetserver/conf.d on primary.example.com set Code Manager settings')
+      end
+    end
+
+    describe 'errors' do
+      # Running Puppet would not replace it.
       it 'fails, naming the error, when the cached catalog cannot be read' do
         allow(File).to receive(:read).with(catalog_path).and_raise(Errno::EACCES, catalog_path)
 
         expect_error(["Could not read the catalog cached at #{catalog_path}: Permission denied."], 'peadm/catalog-unreadable')
+      end
+
+      # Only CatalogUnavailable means no catalog: an unexpected error while
+      # reading one is still an error, and its message is never printed.
+      it 'reports an unexpected error inside reading the catalog as an error, not as no catalog' do
+        stub_catalog
+        allow(File).to receive(:mtime).with(catalog_path).and_raise(ArgumentError, 'git@SECRET')
+
+        msg = expect_error(["Unexpected error reading the Code Manager settings from #{catalog_path}: ArgumentError at "], 'peadm/catalog-unreadable')
+        expect(msg).not_to include('SECRET')
       end
 
       # A forced error, so the check does not depend on which Ruby errors quote values.

@@ -8,8 +8,11 @@
 # Hiera data in the control repo. Settings from the catalog that hold a secret
 # are named, not carried; for sources and git_repositories, only the entries
 # that hold one are left out (unless all do, or the catalog marks the setting
-# Sensitive). It also warns about an old catalog, and about SSH host keys and
-# conf.d Code Manager settings that the migration backup does not carry. See
+# Sensitive). Without a cached catalog that it can use, it carries the PE
+# Master group's settings only, and warns. It also warns about an old catalog,
+# about a private key that any user can read or write and a token file that
+# any user can write, and about SSH host keys and conf.d Code Manager settings
+# that the migration backup does not carry. See
 # documentation/migration/migrating.md.
 #
 # @param old_primary_host
@@ -204,8 +207,9 @@ plan peadm::migrate (
   # task finds a file that is not one to copy, when a copy, the delete of its
   # local copy or the chown after the install fails, in the warning about
   # files to copy to a replica, and in the task's notes about the catalog, the
-  # SSH host keys file and conf.d files. (With replica_host, add_replica's
-  # copy to the replica names its key too, even when it works.)
+  # files to copy, the SSH host keys file and conf.d files. (With
+  # replica_host, add_replica's copy to the replica names its key too, even
+  # when it works.)
   $old_primary_target = get_targets($old_primary_host)[0]
   # For messages: the hosts may be given as one-element lists, which would
   # print with brackets.
@@ -233,7 +237,9 @@ plan peadm::migrate (
     'r10k_git_provider' => "'rugged' or 'shellgit'",
   }
   # catalog: also the settings the old primary's last catalog used, wherever
-  # they are set (PE-49231 multi-repo, PE-45758).
+  # they are set (PE-49231 multi-repo, PE-45758). Without a cached catalog it
+  # can use, the task notes that and returns the PE Master group's settings
+  # only, with catalog undef.
   $code_manager_read = run_task('peadm::get_code_manager_config', $old_primary_target,
     'catalog'       => true,
     '_catch_errors' => true,
@@ -261,7 +267,14 @@ plan peadm::migrate (
         'entries' => Array[Struct[{ 'hosts' => Array[String[1], 1], 'type' => String[1] }]],
         'hashed'  => Integer[0],
     }]
-    and $code_manager_read['catalog'] =~ String[1]) {
+    # catalog is null (undef) only without a catalog, and then there is
+    # nothing from one.
+    and 'catalog' in $code_manager_read.value
+    and ($code_manager_read['catalog'] =~ String[1] or (
+        $code_manager_read['catalog'] =~ Undef
+        and empty($code_manager_output['catalog_settings']) and empty($code_manager_output['key_files'])
+        and empty($code_manager_read['secrets']) and empty($code_manager_read['secret_entries'])
+    ))) {
     'peadm::get_code_manager_config returned output in an unexpected form'
   }
   if $code_manager_read_error {
@@ -275,10 +288,13 @@ plan peadm::migrate (
 
   # What the task notes: which node group it read (that it is not named PE
   # Master, which of several it used, or that several groups could be the PE
-  # Infrastructure group); that the group's data for a Code Manager class had
-  # no effect because the old primary's catalog has Code Manager off; that the
-  # catalog may be out of date (its age, or its environment); conf.d files
-  # with Code Manager settings; and a file or check it could not read or run.
+  # Infrastructure group); why there is no cached catalog it can use (the
+  # warning below says what that leaves out); that the group's data for a
+  # Code Manager class had no effect because the old primary's catalog has
+  # Code Manager off; that the catalog may be out of date (its age, or its
+  # environment); a file to copy that any user can read or write; conf.d
+  # files with Code Manager settings; and a file or check it could not read
+  # or run.
   # The settings below are checked after this, and a failure can name "the PE
   # Master node group", so say which group it was first.
   # Bolt shows a task's stderr only with --stream, so print it here, and again
@@ -455,22 +471,28 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
   # sources lists the repositories to deploy (without it, Code Manager
   # deploys r10k_remote alone); git_repositories holds Git settings (keys,
   # tokens, proxies) for repositories, matched by their remote.
+  # (Heredocs here are assigned to a variable before they are used:
+  # puppet-lint's strict_indent, which rake lint turns off, misreads one that
+  # is an argument or a hash value.)
+  $sources_note = @(NOTE/L)
+    so none of the repositories it lists is carried across. \
+    Until it is set, Code Manager on the new primary deploys only the repository in r10k_remote, if one is set
+    |- NOTE
+  $git_repositories_note = @(NOTE/L)
+    so the Git settings of none of the repositories it lists are carried across, \
+    and Code Manager on the new primary uses the global Git settings for them
+    |- NOTE
   $repository_list_notes = {
-    'puppet_enterprise::master::code_manager::sources'              => @(NOTE/L),
-      so none of the repositories it lists is carried across. \
-      Until it is set, Code Manager on the new primary deploys only the repository in r10k_remote, if one is set
-      |- NOTE
-    'puppet_enterprise::master::code_management::git_repositories' => @(NOTE/L),
-      so the Git settings of none of the repositories it lists are carried across, \
-      and Code Manager on the new primary uses the global Git settings for them
-      |- NOTE
+    'puppet_enterprise::master::code_manager::sources'              => $sources_note,
+    'puppet_enterprise::master::code_management::git_repositories' => $git_repositories_note,
   }
   $code_manager_secrets.each |$setting| {
     $not_carried_note = $repository_list_notes[$setting].lest || { 'so it is not carried across' }
-    out::message(@("MSG"/L))
+    $secret_warning = @("MSG"/L)
       Warning: ${setting} is set on the old primary but holds a secret, ${not_carried_note}. \
       Set it on the new primary after the migration.
       |- MSG
+    out::message($secret_warning)
   }
   # The settings carried without their entries that hold a secret, each with
   # labels for those entries (a source's name, or a position counting from
@@ -486,20 +508,37 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
       true    => ' (positions count from 0)',
       default => '',
     }
-    out::message(@("MSG"/L))
+    $entries_warning = @("MSG"/L)
       Warning: ${setting} is carried across without these entries, which hold a secret: ${entries.join(', ')}${positions_note}. \
       Until you add them, by setting the whole setting on the new primary after the migration, Code Manager there \
       ${entry_losses[$setting]}.
       |- MSG
+    out::message($entries_warning)
+  }
+  # Without a catalog that the task can use (its note says why), only the PE
+  # Master group's settings are carried, with r10k_known_hosts from pe.conf.
+  $no_catalog_warning = if $code_manager_read['catalog'] =~ Undef {
+    @("MSG"/L)
+      without the old primary's catalog, only the r10k_remote, r10k_private_key, r10k_known_hosts and \
+      r10k_git_provider of its PE Master node group are carried (r10k_known_hosts from its pe.conf, if the group \
+      does not set it), and only the r10k_private_key file, if one is set, is copied. Other Code Manager settings are \
+      not carried. Those set outside the group, such as in Hiera data in the control repo, are neither carried nor \
+      named, and the files they name are not copied: set them on the new primary after the migration (to have them \
+      carried, run Puppet on ${old_primary_name} before you run peadm::migrate).
+      |- MSG
+  }
+  if $no_catalog_warning {
+    out::message("Warning: ${no_catalog_warning}")
   }
   $catalog_carried = $catalog_settings.keys
   unless empty($catalog_carried) {
-    out::message(@("MSG"/L))
+    $catalog_message = @("MSG"/L)
       These Code Manager settings are carried from the old primary's last Puppet catalog (${code_manager_read['catalog']}), \
       which has them wherever they are set, such as in Hiera data in the control repo, in pe.conf, or in the PE Master node \
       group's configuration data: ${catalog_carried.join(', ')}. The new primary gets them in its pe.conf, where Hiera data \
       in the control repo and node group configuration data override them.
       |- MSG
+    out::message($catalog_message)
   }
 
   # The private key and OAuth token files: the PE Master group's deploy key, and
@@ -522,11 +561,12 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
     # group or other read bits is private only because the directory is.
     $key_private_error = peadm::private_download_dir('code-manager-key')
     if $key_private_error {
-      fail_plan(@("MSG"/L), 'peadm/deploy-key-copy-failed')
+      $private_dir_error = @("MSG"/L)
         Could not copy the Code Manager file ${code_manager_file} from ${old_primary_name} to ${new_primary_name}: \
         could not make the Bolt project's downloads/code-manager-key directory private (${key_private_error}). \
         Nothing has been backed up or installed yet: fix that directory on this machine, then run peadm::migrate again.${copied_note}
         |- MSG
+      fail_plan($private_dir_error, 'peadm/deploy-key-copy-failed')
     }
     $key_download = download_file($code_manager_file, 'code-manager-key', $old_primary_target, '_catch_errors' => true).first
     if $key_download.ok {
@@ -535,7 +575,8 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
       # stdlib::shell_escape, not shellquote: for a path that has a ' and a !
       # shellquote writes "...\!..." in double quotes, which a shell reads as
       # another path.
-      $key_dir = run_command("mkdir -p ${stdlib::shell_escape(dirname($code_manager_file))}", $new_primary_host, '_catch_errors' => true).first
+      $key_dir_command = "mkdir -p ${stdlib::shell_escape(dirname($code_manager_file))}"
+      $key_dir = run_command($key_dir_command, $new_primary_host, '_catch_errors' => true).first
       $key_upload = $key_dir.ok ? {
         true    => upload_file($key_download['path'], $code_manager_file, $new_primary_host, '_catch_errors' => true).first,
         default => $key_dir,
@@ -838,10 +879,14 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
       |- MSG
   }
   unless empty($catalog_carried) {
-    out::message(@("MSG"/L))
+    $catalog_message_at_end = @("MSG"/L)
       Migration finished. These Code Manager settings were carried from the old primary's catalog, \
       and are in the new primary's pe.conf: ${catalog_carried.join(', ')}.
       |- MSG
+    out::message($catalog_message_at_end)
+  }
+  if $no_catalog_warning {
+    out::message("Warning: migration finished, but ${no_catalog_warning}")
   }
   if $key_owner_warning {
     out::message("Warning: migration finished, but it ${key_owner_warning}")

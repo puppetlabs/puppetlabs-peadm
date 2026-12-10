@@ -29,17 +29,19 @@ require 'zlib'
 # decided that the operator may want to know: about which node group it read,
 # that it read a group that is not named PE Master, which of several groups it
 # used and which it did not, and that several groups could be the PE
-# Infrastructure group; and, with catalog, that the group's configuration data
-# for a Code Manager class had no effect because the catalog has Code Manager
-# off (see check_current), that the catalog may be out of date (see
-# check_catalog_age and check_catalog_environment), that Puppet Server's conf.d has Code Manager settings outside
-# PE's own files (see check_confd), and that a file it checks could not be
-# read, or a check that only warns could not run (see advisory). Node group
-# names and ids, file paths, class names, environment names, durations, byte
-# counts, error classes, system error messages, this task's own source lines
-# and this node's certname only, never setting values. The same
-# lines go to stderr, which Bolt shows only with --stream, so peadm::migrate
-# prints them.
+# Infrastructure group; and, with catalog, that there is no cached catalog it
+# can use (see usable_catalog), that the group's configuration data for a
+# Code Manager class had no effect because the catalog has Code Manager off
+# (see check_current), that the catalog may be out of date (see
+# check_catalog_age and check_catalog_environment), that a file to copy can
+# be read or written by any user (see check_file), that Puppet Server's
+# conf.d has Code Manager settings outside PE's own files (see check_confd),
+# and that a file it checks could not be read, or a check that only warns
+# could not run (see advisory). Node group names and ids, file paths, class
+# names, environment names, durations, byte counts, error classes, system
+# error messages, this task's own source lines and this node's certname
+# only, never setting values. The same lines go to stderr, which Bolt shows
+# only with --stream, so peadm::migrate prints them.
 #
 # With the catalog parameter true (peadm::migrate only), it also reads the
 # values that this node's last catalog used for the two Code Manager classes,
@@ -55,7 +57,9 @@ require 'zlib'
 #   _sensitive.key_files: by setting, the files that the carried settings,
 #     and those that hold a secret, name: private keys and OAuth token files
 #     (see FILE_SETTINGS and FILE_KEYS). Each one, and the PE Master group's
-#     r10k_private_key, is checked first (see check_files).
+#     r10k_private_key, is checked first (see check_files): the task fails
+#     for a file that is not one to copy, and notes one that is copied all
+#     the same but that the operator may want to look at.
 #   secrets: names only of the settings left out because they hold a secret
 #     (see SECRETS, from_catalog and secret?): sources and git_repositories
 #     only when they cannot be split (see split_secret_entries), as when
@@ -72,7 +76,18 @@ require 'zlib'
 #     KNOWN_HOSTS_FILE and known_hosts_entries). peadm::migrate names those
 #     that the r10k_known_hosts it carries does not list.
 #   catalog: which catalog was read: its path, when it was cached and how
-#     long ago, and the environment it was compiled in.
+#     long ago, and the environment it was compiled in; null without one.
+#
+# When there is no cached catalog that it can use (none; one that is not
+# JSON or not a catalog; one that is not this node's; or one without the
+# puppet_enterprise::profile::master class), it notes why (see
+# usable_catalog), and adds all of the above as if the catalog had no Code
+# Manager settings: catalog_settings, key_files, secrets and secret_entries
+# are empty, only the PE Master group's r10k_private_key is checked, the SSH
+# host keys file and conf.d are still checked, and catalog is null.
+# peadm::migrate then carries the PE Master group's settings only, and says
+# what that leaves out. A catalog that exists but cannot be read still fails
+# the task.
 #
 # It fails if the cached catalog is older than the PE Master group's
 # configuration data for a setting it carries, or has Code Manager on where
@@ -89,14 +104,20 @@ require 'zlib'
 # On failure, prints {"_error": {...}} and exits 1. Error messages never quote
 # class parameters, configuration data or file contents. Apart from node
 # group names and ids, and the paths of files that settings name (only when a
-# path is absolute, with no '..' segment or control character), the only
-# outside text they quote is an HTTP error body and network, certificate or
-# file error messages.
+# path is absolute, with no '..' segment or control character) and of the
+# files that those, when symbolic links, link to (on the same condition), the
+# only outside text they quote is an HTTP error body and network, certificate
+# or file error messages.
 #
 # It runs on the old primary under its agent's Ruby, which is 2.5 on PE 2019.8,
 # so it uses no to_h with a block (2.6), no filter_map (2.7), and nothing else
 # newer (see spec/unit/task/get_code_manager_config_spec.rb).
 class GetCodeManagerConfig
+  # There is no cached catalog that the task can use. The message says why,
+  # without quoting the catalog.
+  class CatalogUnavailable < StandardError; end
+  private_constant :CatalogUnavailable
+
   CARRIED = ['r10k_remote', 'r10k_private_key', 'r10k_known_hosts', 'r10k_git_provider'].freeze
   PROFILE = 'puppet_enterprise::profile::master'
   PROFILE_SETTING = %r{\A(r10k_|code_manager_)}.freeze
@@ -107,7 +128,9 @@ class GetCodeManagerConfig
   GROUPS_PATH = '/classifier-api/v1/groups'
   CLASSIFIER_PORT = 4433
   CLASSIFIER_ERROR = 'peadm/classifier-request-failed'
-  CATALOG_MISSING = 'peadm/catalog-missing'
+  # The kind of the error for a cached catalog that exists but cannot be
+  # read, and of an unexpected error while reading one. (Without one that the
+  # task can use, it notes that instead; see usable_catalog.)
   CATALOG_ERROR = 'peadm/catalog-unreadable'
   CATALOG_OLD = 'peadm/catalog-out-of-date'
   FILE_ERROR = 'peadm/invalid-key-file'
@@ -260,6 +283,22 @@ class GetCodeManagerConfig
     'oauth-token' => :token, 'oauth_token' => :token
   }.freeze
   MAX_FILE_SIZE = 64 * 1024
+  # How read_as_pe_puppet's child ended, other than with 0 (read), and what
+  # each means for the file. (Not 1, which Ruby itself exits with on an
+  # error.)
+  PE_PUPPET_DENIED = 10
+  PE_PUPPET_CHANGED = 11
+  PE_PUPPET_NOT_RUN = 12
+  PE_PUPPET_FAILED = 13
+  # The start of a problem for a file that could not be checked, which may
+  # be fine.
+  UNCHECKED = 'could not check that pe-puppet, which Code Manager runs as, can read it'
+  PE_PUPPET_PROBLEMS = {
+    PE_PUPPET_DENIED => 'pe-puppet, which Code Manager runs as, cannot read it',
+    PE_PUPPET_CHANGED => 'it changed while it was being checked: try again',
+    PE_PUPPET_NOT_RUN => "#{UNCHECKED}: the check could not run as pe-puppet (the task must run as root)",
+    PE_PUPPET_FAILED => UNCHECKED,
+  }.freeze
   # An OAuth token, as r10k checks one (R10K::Git::Rugged::Credentials).
   TOKEN = %r{\A[\w\-.~+/]+\z}.freeze
 
@@ -360,13 +399,17 @@ class GetCodeManagerConfig
   # @step names what is being read, for an unexpected error.
   def add_catalog(result, settings, data, pe_master, group_on)
     @step = [catalog_path, CATALOG_ERROR]
-    catalog = catalog_classes
-    check_current(catalog, data, group_on)
-    advisory("the catalog's age", 'If you changed Code Manager settings since its last Puppet run, set them on the new primary after the ' \
-                                  'migration.') { check_catalog_age(catalog) }
-    advisory("the catalog's environment", 'If you keep Code Manager settings in Hiera data in an environment other than the ' \
-                                          "catalog's, set them on the new primary after the migration.") { check_catalog_environment(catalog) }
-    found = from_catalog(catalog[:classes], catalog[:sensitive], settings)
+    catalog = usable_catalog
+    if catalog
+      check_current(catalog, data, group_on)
+      advisory("the catalog's age", 'If you changed Code Manager settings since its last Puppet run, set them on the new primary after the ' \
+                                    'migration.') { check_catalog_age(catalog) }
+      advisory("the catalog's environment", 'If you keep Code Manager settings in Hiera data in an environment other than the ' \
+                                            "catalog's, set them on the new primary after the migration.") { check_catalog_environment(catalog) }
+      found = from_catalog(catalog[:classes], catalog[:sensitive], settings)
+    else
+      found = no_findings
+    end
     @step = ['the files the settings name', FILE_ERROR]
     # A setting carried without its entries that hold a secret still names
     # the files of all of its entries, by their places in the whole setting.
@@ -384,8 +427,27 @@ class GetCodeManagerConfig
     host_keys = advisory('the SSH host keys file', "Check #{KNOWN_HOSTS_FILE} yourself: the migration does not carry it.") { known_hosts_entries(read_known_hosts) }
     result['known_hosts_file'] = host_keys || { 'entries' => [], 'hashed' => 0 }
     advisory("Puppet Server's conf.d for Code Manager settings", "Check #{PUPPETSERVER_CONFD} yourself: the migration does not carry it.") { check_confd }
-    result['catalog'] = catalog[:about]
+    result['catalog'] = catalog && catalog[:about]
     result['not_carried'] = (result['not_carried'] - found[:accounted] - result['secrets'] + found[:named]).uniq
+  end
+
+  # The cached catalog (see catalog_classes), or nil, with a note that says
+  # why, when there is none that the task can use. peadm::migrate then carries
+  # the PE Master group's settings only, and says what that leaves out,
+  # rather than stop a migration that may not need the catalog, such as one
+  # that has its Code Manager settings in the group's r10k settings only.
+  def usable_catalog
+    catalog_classes
+  rescue CatalogUnavailable => e
+    note("The catalog that this node's agent cached, #{catalog_path}, #{e.message}, so the Code Manager settings that it used were not read.")
+    nil
+  end
+
+  # What from_catalog finds in a catalog with no Code Manager settings, and
+  # what add_catalog uses without a catalog. A new Hash each time: from_catalog
+  # fills it in.
+  def no_findings
+    { carried: {}, accounted: [], named: [], secrets: {}, secret_entries: {}, split: {} }
   end
 
   # Fails if the cached catalog is older than the PE Master group's settings.
@@ -625,7 +687,7 @@ class GetCodeManagerConfig
   #     entries, each with labels for the entries left out;
   #   split: those settings' whole values (for the files they name).
   def from_catalog(classes, sensitive, settings)
-    found = { carried: {}, accounted: [], named: [], secrets: {}, secret_entries: {}, split: {} }
+    found = no_findings
     SECRETS.each do |klass, names|
       names.each { |name| found[:secrets]["#{klass}::#{name}"] = nil unless unset?(classes[klass][name]) }
     end
@@ -779,21 +841,34 @@ class GetCodeManagerConfig
 
   # Fails, listing every file that is not one for peadm::migrate to copy, as
   # root, to the same path on the new primary, by where it is named, and by
-  # its path when that is safe to show.
+  # its path when that is safe to show (see check_file). Notes, once each, the
+  # files to copy that any user can read or write (see mode_note).
   def check_files(refs)
-    problems = refs.map { |_setting, where, path, kind|
+    problems = []
+    noted = []
+    refs.each do |_setting, where, path, kind|
       what = (kind == :token) ? 'OAuth token file' : 'private key file'
       unless safe_path?(path)
-        next "the #{what} named by #{where}, which is not an absolute path with no '..' segment or control character (its value is not printed)"
+        problems << "the #{what} named by #{where}, which is not an absolute path with no '..' segment or control character (its value is not printed)"
+        next
       end
-      problem = file_problem(path, kind)
-      "the #{what} #{path} named by #{where}: #{problem}" if problem
-    }.compact
+      checked = check_file(path, kind)
+      if checked[:problem]
+        problems << "the #{what} #{path} named by #{where}: #{checked[:problem]}"
+        next
+      end
+      next if checked[:note].nil? || noted.include?(path)
+      noted << path
+      note("The #{what} #{path} named by #{where} on #{certname} #{checked[:note]}. It is copied all the same, to a " \
+           'regular file with mode 0600 at the same path on the new primary, which the migration gives to pe-puppet after the install.')
+    end
     return if problems.empty?
+    unchecked = ''
+    unchecked = ' A file that could not be checked may be fine: fix the cause, then try again.' if problems.any? { |problem| problem.include?(UNCHECKED) }
     error!("These files that Code Manager settings name on #{certname} are not ones to copy: #{problems.join('; ')}. Fix each file, or the " \
            'setting that names it, then try again. A setting from the catalog is fixed where it is set (Hiera data in the control repo, ' \
            "pe.conf, or the PE Master node group's configuration data), and then Puppet must run on #{certname} so that its cached catalog " \
-           'has the change (deploy the control repo first if the setting is in Hiera data there).', FILE_ERROR)
+           "has the change (deploy the control repo first if the setting is in Hiera data there).#{unchecked}", FILE_ERROR)
   end
 
   # An absolute path with no '..' segment or control, format, line or
@@ -802,21 +877,65 @@ class GetCodeManagerConfig
     path.is_a?(String) && path.start_with?('/') && !path.split('/').include?('..') && !path.match?(%r{[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]})
   end
 
-  # Why a file at a safe_path? is not one to copy, or nil. It must be a
-  # regular file (not a symbolic link) of at most MAX_FILE_SIZE bytes that
-  # pe-puppet, which Code Manager runs as, can read and other users cannot
-  # (so that a setting that names a system file by mistake does not replace
-  # it on the new primary). A private key must begin one on its first line; a
-  # token file must hold one token, in the characters r10k allows in one. What
-  # is read is never quoted.
-  def file_problem(path, kind)
+  # Checks a file at a safe_path? for check_files. Returns { problem: why it
+  # is not one to copy }, or { note: what the operator may want to know about
+  # one to copy, or nil }. What is read is never quoted.
+  #
+  # A file to copy is not a symbolic link: peadm::migrate copies it by its
+  # path later, and with Bolt's run-as that copies a link itself (the problem
+  # names the file it links to, to name in the setting instead, when that is
+  # safe to show). It is a regular file, not empty (as files in /proc look),
+  # of at most MAX_FILE_SIZE bytes, that pe-puppet, which Code Manager runs
+  # as, can read (see read_as_pe_puppet). A private key must begin one on its
+  # first line. A token file must hold one token, in the characters r10k
+  # allows in one, and its mode must not let others read it: an OAuth token
+  # file never needs that, and a system file of one line, such as
+  # /etc/hostname, looks like one. These checks keep a setting that names a
+  # system file by mistake, such as an SSH host key, from replacing it on the
+  # new primary; they do not stop a user who can write the file's directory
+  # from swapping it before peadm::migrate copies it. A private key that
+  # others can read or write, or a token file that others can write, is
+  # copied all the same, with a note: before PE-49231, peadm::migrate copied
+  # the PE Master group's deploy key without any check.
+  def check_file(path, kind)
     stat = File.lstat(path)
-    return 'it is a symbolic link' if stat.symlink?
-    return 'it is not a regular file' unless stat.file?
-    return "it is larger than #{MAX_FILE_SIZE} bytes" if stat.size > MAX_FILE_SIZE
-    return 'any user can read or write it' if stat.mode.anybits?(0o006)
-    return 'by its owner, group and mode, pe-puppet, which Code Manager runs as, cannot read it' unless pe_puppet_reads?(stat)
-    content = File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) { |file| file.read(MAX_FILE_SIZE).to_s }
+    return { problem: symlink_problem(path) } if stat.symlink?
+    return { problem: 'it is not a regular file' } unless stat.file?
+    return { problem: 'it is empty' } if stat.zero?
+    return { problem: "it is larger than #{MAX_FILE_SIZE} bytes" } if stat.size > MAX_FILE_SIZE
+    return { problem: 'any user can read it' } if kind == :token && stat.mode.anybits?(0o004)
+    content, problem = read_as_pe_puppet(path, stat)
+    problem ||= content_problem(content, kind)
+    return { problem: problem } if problem
+    { note: mode_note(stat) }
+  rescue SystemCallError => e
+    # Not e.message, which quotes the path as it is.
+    { problem: SystemCallError.new(nil, e.errno).message }
+  end
+
+  # Why a file that is a symbolic link is not one to copy: what it links to,
+  # to name in the setting instead, when that is safe to show.
+  def symlink_problem(path)
+    target = File.realpath(path)
+    shown = (target.valid_encoding? && safe_path?(target)) ? target : 'a file whose path is not printed'
+    "it is a symbolic link to #{shown}: name that file in the setting instead"
+  rescue SystemCallError
+    'it is a symbolic link to a file that does not exist'
+  end
+
+  # What the operator may want to know about a file's mode, or nil: that
+  # others can read it, write it, or both.
+  def mode_note(stat)
+    case stat.mode & 0o006
+    when 0o006 then 'can be read and written by any user'
+    when 0o004 then 'can be read by any user'
+    when 0o002 then 'can be written by any user'
+    end
+  end
+
+  # Why a file's content is not a private key or a token file's, or nil.
+  # content is binary: any bytes can be matched.
+  def content_problem(content, kind)
     if kind == :token
       return nil if content.strip.match?(TOKEN)
       return 'it does not hold one token (one line of text with no spaces)'
@@ -824,20 +943,72 @@ class GetCodeManagerConfig
     first_line = content.lines.first.to_s
     return nil if first_line.start_with?('-----BEGIN ') && first_line.include?('PRIVATE KEY-----')
     'its first line is not a -----BEGIN ... PRIVATE KEY----- line'
-  rescue SystemCallError => e
-    # Not e.message, which quotes the path as it is.
-    SystemCallError.new(nil, e.errno).message
   end
 
-  # Whether the pe-puppet user can read a file, by its owner, group (pe-puppet's
-  # own, or one it is a member of) and mode. ACLs are not looked at.
-  def pe_puppet_reads?(stat)
-    user = Etc.getpwnam('pe-puppet')
-    return stat.mode.anybits?(0o400) if stat.uid == user.uid
-    stat.mode.anybits?(0o040) && (stat.gid == user.gid || Array(Etc.getgrgid(stat.gid)&.mem).include?('pe-puppet'))
+  # The start of a file (at most MAX_FILE_SIZE bytes, binary) as pe-puppet
+  # reads it, as [content, nil], or [nil, problem]. It is read as pe-puppet,
+  # in a child process that sends it back through a pipe, so that ACLs and the
+  # directories above it count, and so that this check never opens, as root,
+  # a path that another user can change. stat: what File.lstat gave for the
+  # file, which the child checks it opened.
+  def read_as_pe_puppet(path, stat)
+    user = pe_puppet_user
+    return [nil, "#{PE_PUPPET_PROBLEMS[PE_PUPPET_FAILED]}: there is no pe-puppet user"] unless user
+    reader, writer = IO.pipe
+    reader.binmode
+    pid = Process.fork do
+      reader.close
+      status = read_in_child(user, path, stat, writer)
+    ensure
+      # exit!, so that the child runs none of the task's own exit handling.
+      exit!(status || PE_PUPPET_FAILED)
+    end
+    writer.close
+    content = reader.read
+    exit_status = Process.wait2(pid)[1]
+    pid = nil
+    return [content, nil] if exit_status.success?
+    [nil, PE_PUPPET_PROBLEMS.fetch(exit_status.exitstatus, PE_PUPPET_PROBLEMS[PE_PUPPET_FAILED])]
+  rescue SystemCallError, NotImplementedError => e
+    [nil, "#{PE_PUPPET_PROBLEMS[PE_PUPPET_FAILED]} (#{e.class})"]
+  ensure
+    [reader, writer].each { |io| io.close if io && !io.closed? }
+    Process.wait(pid) if pid
+  end
+
+  def pe_puppet_user
+    Etc.getpwnam('pe-puppet')
   rescue ArgumentError
-    # No pe-puppet user, or no such group.
-    false
+    nil
+  end
+
+  # In read_as_pe_puppet's child: becomes pe-puppet, opens the file without
+  # following a symbolic link (NONBLOCK: a FIFO does not make it wait),
+  # checks that it is still the file that stat is for, and writes its start
+  # to writer. Returns the child's exit status (see PE_PUPPET_PROBLEMS).
+  def read_in_child(user, path, stat, writer)
+    begin
+      Process.initgroups('pe-puppet', user.gid)
+      Process::GID.change_privilege(user.gid)
+      Process::UID.change_privilege(user.uid)
+    rescue StandardError
+      return PE_PUPPET_NOT_RUN
+    end
+    # Not root (a pe-puppet user with uid 0 would read as root).
+    return PE_PUPPET_NOT_RUN if Process.euid.zero? || Process.euid != user.uid
+    File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK | File::NOCTTY) do |file|
+      opened = file.stat
+      return PE_PUPPET_CHANGED unless opened.file? && opened.dev == stat.dev && opened.ino == stat.ino
+      writer.write(file.read(MAX_FILE_SIZE).to_s)
+    end
+    0
+  rescue Errno::EACCES, Errno::EPERM
+    PE_PUPPET_DENIED
+  rescue Errno::ELOOP, Errno::ENOENT
+    # A symbolic link put in its place (NOFOLLOW), or the file removed, since the lstat.
+    PE_PUPPET_CHANGED
+  rescue StandardError
+    PE_PUPPET_FAILED
   end
 
   # This node's last catalog, as its agent cached it.
@@ -856,21 +1027,17 @@ class GetCodeManagerConfig
   #   environment: the environment it was compiled in, as text only;
   #   about: which catalog it is (its path, when it was cached and how long
   #     ago, and its environment).
-  # Fails if there is no catalog for this node with the profile class, so
-  # that a missing catalog is not taken for no settings. Errors never quote
-  # the catalog.
+  # Raises CatalogUnavailable if there is no catalog for this node with the
+  # profile class, so that usable_catalog notes that rather than silently
+  # reading no settings. Its message says why, and never quotes the catalog.
   def catalog_classes
-    catalog = JSON.parse(File.read(catalog_path))
+    catalog = parse_catalog(File.read(catalog_path))
     resources = catalog.is_a?(Hash) ? catalog['resources'] : nil
-    unless resources.is_a?(Array) && resources.all?(Hash)
-      error!("The catalog cached at #{catalog_path} is not a Puppet catalog (it has no list of resources).", CATALOG_ERROR)
-    end
-    unless catalog['name'] == certname
-      error!("The catalog cached at #{catalog_path} is not for #{certname}. Run Puppet on #{certname}, then try again.", CATALOG_ERROR)
-    end
+    raise CatalogUnavailable, 'is not a Puppet catalog (it has no list of resources)' unless resources.is_a?(Array) && resources.all?(Hash)
+    raise CatalogUnavailable, "is not for #{certname}" unless catalog['name'] == certname
     classes = {}
     resources.each { |resource| classes[resource['title'].to_s.downcase] = resource if resource['type'] == 'Class' }
-    catalog_missing!("has no #{PROFILE} class") unless classes.key?(PROFILE)
+    raise CatalogUnavailable, "has no #{PROFILE} class" unless classes.key?(PROFILE)
     found = Hash[CODE_MANAGER_CLASSES.map { |klass| [klass, classes[klass] || {}] }]
     cached_at = File.mtime(catalog_path)
     environment = printable(catalog['environment'])
@@ -886,15 +1053,18 @@ class GetCodeManagerConfig
       about: about,
     }
   rescue Errno::ENOENT
-    catalog_missing!('does not exist')
+    raise CatalogUnavailable, 'does not exist'
   rescue SystemCallError => e
+    # Not a missing catalog, which running Puppet would replace.
     error!("Could not read the catalog cached at #{catalog_path}: #{SystemCallError.new(nil, e.errno).message}.", CATALOG_ERROR)
-  rescue JSON::ParserError
-    error!("The catalog cached at #{catalog_path} is not JSON.", CATALOG_ERROR)
   end
 
-  def catalog_missing!(what)
-    error!("The catalog that this node's agent cached, #{catalog_path}, #{what}. Run Puppet on #{certname}, then try again.", CATALOG_MISSING)
+  # The cached catalog's text, parsed as UTF-8, which Puppet writes, whatever
+  # this process's locale is.
+  def parse_catalog(text)
+    JSON.parse(text.dup.force_encoding(Encoding::UTF_8))
+  rescue JSON::ParserError, EncodingError
+    raise CatalogUnavailable, 'is not JSON'
   end
 
   # Finds the PE Master node group. Customers rename built-in node groups

@@ -1579,6 +1579,46 @@ describe 'peadm::migrate' do
         expect(run_plan('peadm::migrate', base_params)).to be_ok
       end
 
+      # With no cached catalog that it can use (the agent's
+      # cache cleared, say), the task notes why and returns the PE Master
+      # group's settings only, with catalog undef. The migration carries on
+      # with them, copies the group's deploy key, and says what is left out.
+      it "carries the PE Master group's settings and deploy key, and says what is left out, when there is no catalog to read" do
+        stub_full_flow!
+        note = "The catalog that this node's agent cached, /opt/puppetlabs/puppet/cache/client_data/catalog/old_primary.json, does not exist, so " \
+               'the Code Manager settings that it used were not read.'
+        allow_task('peadm::get_code_manager_config').with_targets([old_primary_host]).always_return(
+          '_sensitive' => Puppet::Pops::Types::PSensitiveType::Sensitive.new('settings' => { 'r10k_remote' => remote, 'r10k_private_key' => key_path },
+                                                                             'catalog_settings' => {}, 'key_files' => {}),
+          'not_carried' => [], 'secrets' => [], 'catalog' => nil, 'warnings' => [note], **NO_CATALOG_FINDINGS
+        )
+        expect_install_pe_conf_data("#{prefix}r10k_remote" => remote, "#{prefix}r10k_private_key" => key_path)
+        left_out = 'without the old primary\'s catalog, only the r10k_remote, r10k_private_key, r10k_known_hosts and r10k_git_provider of its ' \
+                   'PE Master node group are carried (r10k_known_hosts from its pe.conf, if the group does not set it), and only the ' \
+                   'r10k_private_key file, if one is set, is copied. Other Code Manager settings are not carried. Those set outside the group, ' \
+                   'such as in Hiera data in the control repo, are neither carried nor named, and the files they name are not copied: set them ' \
+                   'on the new primary after the migration (to have them carried, run Puppet on old_primary before you run peadm::migrate).'
+        expect_out_message.with_params("Warning: #{note}")
+        expect_out_message.with_params("Warning: #{left_out}")
+        expect_out_message.with_params("Warning: migration finished, but #{left_out}")
+        expect_out_message.with_params("Warning: migration finished. About the old primary's Code Manager settings: #{note}")
+        expect_out_message.with_params(message_containing('carried from the old primary')).not_be_called
+
+        with_downloaded_key do |local_key|
+          expect_upload(local_key).with_destination(key_path).with_targets([new_primary_host])
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+      end
+
+      it 'says nothing about a missing catalog when there is one' do
+        stub_full_flow!
+        stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: {})
+        expect_out_message.with_params(message_containing("without the old primary's catalog")).not_be_called
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
       it 'says nothing about the catalog when nothing is carried from it' do
         stub_full_flow!
         stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: {})
@@ -1965,7 +2005,33 @@ describe 'peadm::migrate' do
       [
         ['no catalog_settings', { '_sensitive' => { 'settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG }],
         ['no secrets', { '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'catalog' => CACHED_CATALOG }],
+        # The catalog key is required. It is null only without a cached catalog,
+        # and then nothing comes from one.
         ['no catalog', { '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [] }],
+        ['a null catalog with settings from it', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => { 'puppet_enterprise::master::code_manager::deploy_pool_size' => 3 }, 'key_files' => {} },
+          'not_carried' => [], 'secrets' => [], 'catalog' => nil
+        }],
+        ['a null catalog with key files from it', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => { 'puppet_enterprise::master::code_management::git_private_key' => ['/k.rsa'] } },
+          'not_carried' => [], 'secrets' => [], 'catalog' => nil
+        }],
+        ['a null catalog with secrets from it', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [],
+          'secrets' => ['puppet_enterprise::master::code_management::forge_authorization_token'], 'catalog' => nil
+        }],
+        ['a null catalog with entries left out of a setting from it', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [],
+          'secret_entries' => { 'puppet_enterprise::master::code_manager::sources' => ['[0]'] }, 'catalog' => nil
+        }],
+        ['link_targets, which the task does not return', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {}, 'link_targets' => {} },
+          'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG
+        }],
+        ['a catalog that is not text', {
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [], 'catalog' => 42
+        }],
+        ['an empty catalog', { '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [], 'catalog' => '' }],
         ['a secret in catalog_settings', {
           '_sensitive' => { 'settings' => {}, 'catalog_settings' => { 'puppet_enterprise::master::code_management::forge_authorization_token' => 'x' }, 'key_files' => {} },
           'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG
@@ -2003,7 +2069,8 @@ describe 'peadm::migrate' do
           'not_carried' => [], 'secrets' => [], 'catalog' => CACHED_CATALOG
         }],
         ['secrets that are not setting names', {
-          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => ['']
+          '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [''],
+          'catalog' => CACHED_CATALOG
         }],
         ['entries left out that are not listed by setting', {
           '_sensitive' => { 'settings' => {}, 'catalog_settings' => {}, 'key_files' => {} }, 'not_carried' => [], 'secrets' => [],
