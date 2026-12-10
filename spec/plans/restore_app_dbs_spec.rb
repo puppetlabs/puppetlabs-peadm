@@ -25,6 +25,10 @@ describe 'peadm::restore' do
      'pe-infra-assistant', 'pe-workflow', 'pe-code-manager', 'postgres', 'template1']
   end
   let(:recovery_dir) { '/input/file' }
+  # PE-47664: the app services the first stop finds running, and those the
+  # final check finds not running again
+  let(:app_services_active) { [] }
+  let(:app_services_not_back) { [] }
   let(:migration_params) do
     { 'targets' => 'primary', 'input_file' => '/input/file.tar.gz', 'restore_type' => 'migration', 'console_password' => 'Password1' }
   end
@@ -47,6 +51,10 @@ describe 'peadm::restore' do
       # pe-ca restore is out of scope here: no pe-ca dump, so report 'skip'
       stdout = if command.include?('pe-ca.dump.d')
                  'skip'
+               elsif app_services_stop?(command)
+                 app_services_active.map { |svc| "active: #{svc}\nStopping #{svc}" }.join("\n")
+               elsif command.include?('systemctl is-active --quiet')
+                 app_services_not_back.join("\n")
                elsif command.include?('; else echo ')
                  secrets_missing.join("\n")
                elsif command.include?('/opt/puppetlabs/server/pe_build')
@@ -61,6 +69,14 @@ describe 'peadm::restore' do
                end
       Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'stdout' => stdout }) })
     end
+  end
+
+  # PE-47664: the infra-assistant, patching and workflow services load their
+  # secret key only when they start. One left running through the restore keeps
+  # the key it had before, and cannot read the restored data. The stop of all
+  # three runs as one command; workflow-service is just the marker used to find it.
+  def app_services_stop?(command)
+    command.include?('systemctl stop pe-workflow-service.service')
   end
 
   # the command that checks which app database dumps are in the backup
@@ -450,6 +466,78 @@ describe 'peadm::restore' do
       expect(keys).to be < first_restore
     end
 
+    it 'stops the services that use these keys before anything is restored, and again before their keys' do
+      expect(run_plan('peadm::restore', migration_params)).to be_ok
+      stops = call_log.each_index.select { |i| app_services_stop?(call_log[i]) }
+      expect(stops.size).to eq(2)
+      expect(call_log[stops.first]).to eq(call_log[stops.last])
+      ['infra-assistant', 'patching-service', 'workflow-service'].each do |svc|
+        # older PE versions lack some of these services, so only installed units are stopped;
+        # the first stop also says which were running
+        expect(call_log[stops.first]).to include(
+          "if systemctl cat pe-#{svc}.service >/dev/null 2>&1; then if systemctl is-active --quiet pe-#{svc}.service; " \
+          "then echo 'active: pe-#{svc}'; fi; echo 'Stopping pe-#{svc}'; " \
+          "systemctl stop pe-#{svc}.service || { echo 'Could not stop pe-#{svc}' >&2; exit 1; }; " \
+          "else echo 'pe-#{svc} is not installed, so it is not stopped'; fi",
+        )
+      end
+      # the first stop comes before any restore: puppet-backup's config scope restores the app databases on some builds
+      expect(stops.first).to be < call_log.index { |c| c.include?('systemctl stop pe-console-services') }
+      expect(stops.first).to be < call_log.index { |c| c.include?('pg_restore') }
+      # the second, after anything that runs puppet-infrastructure configure and could start them again, comes before their keys
+      expect(stops.last).to be > call_log.index { |c| c.include?('systemctl stop pe-console-services') }
+      expect(stops.last).to be < call_log.index { |c| c.include?("#{recovery_dir}/workflow/secrets") }
+      expect(stops.last).to be < call_log.index { |c| c.include?('pg_restore') }
+      expect(stops.last).to be < call_log.index { |c| c.include?('puppet-infrastructure configure --no-recover') }
+    end
+
+    context 'when services that were running before the restore are not running at the end' do
+      let(:app_services_active) { ['pe-patching-service', 'pe-workflow-service'] }
+      let(:app_services_not_back) { ['pe-workflow-service'] }
+
+      it 'checks only those, after the final wait, and warns about the ones not running' do
+        expect_out_message.with_params(
+          'Warning: these services were running before the restore and are not running now: pe-workflow-service. ' \
+          'PE starts them only when they are enabled in its configuration. Enable them there, or start them with ' \
+          "'systemctl start' on primary.",
+        )
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+        check = call_log.find { |c| c.include?('systemctl is-active --quiet') && !app_services_stop?(c) }
+        expect(check).to eq('systemctl is-active --quiet pe-patching-service.service || echo pe-patching-service; ' \
+                            'systemctl is-active --quiet pe-workflow-service.service || echo pe-workflow-service')
+      end
+    end
+
+    context 'when none of the services was running before the restore' do
+      it 'does not check them at the end' do
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+        expect(call_log.none? { |c| c.include?('systemctl is-active --quiet') && !app_services_stop?(c) }).to be true
+      end
+    end
+
+    context 'when one of the services fails to stop' do
+      it 'fails the plan before any key or database is restored' do
+        allow_any_command.return do |targets:, command:, **|
+          call_log << command
+          if app_services_stop?(command)
+            Bolt::ResultSet.new(targets.map do |target|
+              Bolt::Result.new(target, value: { '_error' => { 'kind' => 'puppetlabs.tasks/command-error', 'msg' => 'The command failed with exit code 5', 'details' => {} } })
+            end)
+          else
+            Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'stdout' => '' }) })
+          end
+        end
+        result = run_plan('peadm::restore', migration_params)
+        expect(result).not_to be_ok
+        # the plan fails on the stop command itself, not on something earlier
+        expect(result.value.msg).to include('systemctl stop pe-workflow-service.service')
+        expect(result.value.msg).to include('failed on 1 target')
+        expect(call_log.any? { |c| app_services_stop?(c) }).to be true
+        expect(call_log.none? { |c| c.include?("#{recovery_dir}/workflow/secrets") }).to be true
+        expect(call_log.none? { |c| c.include?('pg_restore') }).to be true
+      end
+    end
+
     it 'restores the keys of only the selected app databases for a custom restore' do
       only_workflow = { 'activity' => false, 'ca' => false, 'classifier' => false, 'code' => false, 'config' => false,
                         'orchestrator' => false, 'puppetdb' => false, 'rbac' => false, 'code-manager' => false, 'hac' => false,
@@ -513,6 +601,17 @@ describe 'peadm::restore' do
       params = { 'targets' => 'primary', 'input_file' => '/input/file.tar.gz', 'restore_type' => 'recovery' }
       expect(run_plan('peadm::restore', params)).to be_ok
       expect(restored_databases).to eq(['pe-puppetdb'])
+    end
+
+    # PE-47664: a recovery restore also puts back the keys of these services
+    it 'stops the services that use the app database keys before the recovery keys are restored' do
+      params = { 'targets' => 'primary', 'input_file' => '/input/file.tar.gz', 'restore_type' => 'recovery' }
+      expect(run_plan('peadm::restore', params)).to be_ok
+      stops = call_log.each_index.select { |i| app_services_stop?(call_log[i]) }
+      expect(stops.size).to eq(2)
+      # before the puppet-backup restore of certs, code and config, and again before the keys
+      expect(stops.first).to be < call_log.index { |c| c.include?('puppet-backup restore') }
+      expect(stops.last).to be < call_log.index { |c| c.include?("#{recovery_dir}/recovery/secrets/") }
     end
   end
 end

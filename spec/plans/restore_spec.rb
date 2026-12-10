@@ -10,6 +10,17 @@ describe 'peadm::restore' do
   backup_dir = '/input/file'
   backup_tarball = "#{backup_dir}.tar.gz"
 
+  # PE-47664: the services that load their secret key only at startup are stopped
+  # (where installed) before their keys and databases are restored
+  def app_services_stop_command
+    ['infra-assistant', 'patching-service', 'workflow-service'].map { |svc|
+      "if systemctl cat pe-#{svc}.service >/dev/null 2>&1; " \
+        "then if systemctl is-active --quiet pe-#{svc}.service; then echo 'active: pe-#{svc}'; fi; " \
+        "echo 'Stopping pe-#{svc}'; systemctl stop pe-#{svc}.service || { echo 'Could not stop pe-#{svc}' >&2; exit 1; }; " \
+        "else echo 'pe-#{svc} is not installed, so it is not stopped'; fi"
+    }.join(' && ')
+  end
+
   def recovery_secrets_command
     copies = ['console-services', 'orchestration-services', 'infra-assistant', 'patching-service', 'workflow-service'].map do |svc|
       src = "/input/file/recovery/secrets/#{svc}"
@@ -95,6 +106,7 @@ describe 'peadm::restore' do
     expect_command("umask 0077   && cd /input   && tar -xzf /input/file.tar.gz\n")
     expect_command("/opt/puppetlabs/bin/puppet-backup restore   --scope=certs,code,config   --tempdir=/input/file   --force   /input/file/recovery/pe_backup-*tgz\n")
     expect_command("systemctl stop pe-console-services pe-nginx pxp-agent pe-puppetserver                pe-orchestration-services puppet pe-puppetdb\n")
+    expect_command(app_services_stop_command).be_called_times(2)
     expect_command("test -f /input/file/rbac/secrets/keys.json   && cp -rp /input/file/rbac/secrets/keys.json /etc/puppetlabs/console-services/conf.d/secrets/   || echo secret ldap key doesnt exist\n")
     expect_command(recovery_secrets_command)
     expect_command("su - pe-postgres -s /bin/bash -c   \"/opt/puppetlabs/server/bin/psql      --tuples-only      -d 'pe-puppetdb'      -c 'DROP SCHEMA IF EXISTS pglogical CASCADE;'\"\n").be_called_times(2)
@@ -124,6 +136,7 @@ describe 'peadm::restore' do
       expect_command("umask 0077   && cd /input   && tar -xzf /input/file.tar.gz\n")
       expect_command("/opt/puppetlabs/bin/puppet-backup restore   --scope=certs,code,config   --tempdir=/input/file   --force   /input/file/recovery/pe_backup-*tgz\n")
       expect_command("systemctl stop pe-console-services pe-nginx pxp-agent pe-puppetserver                pe-orchestration-services puppet pe-puppetdb\n")
+      expect_command(app_services_stop_command).be_called_times(2)
       expect_command("test -f /input/file/rbac/secrets/keys.json   && cp -rp /input/file/rbac/secrets/keys.json /etc/puppetlabs/console-services/conf.d/secrets/   || echo secret ldap key doesnt exist\n")
       expect_command(recovery_secrets_command)
       expect_command("su - pe-postgres -s /bin/bash -c   \"/opt/puppetlabs/server/bin/psql      --tuples-only      -d 'pe-puppetdb'      -c 'DROP SCHEMA IF EXISTS pglogical CASCADE;'\"\n").be_called_times(2)
@@ -274,7 +287,8 @@ describe 'peadm::restore' do
       expect(run_plan('peadm::restore', migration_params)).to be_ok
 
       expect(call_log).to include(export_command, import_command, 'rbac_token')
-      shutdown_index = call_log.index { |c| c.include?('systemctl stop') }
+      # the core services' shutdown, not the earlier stop of the app services (PE-47664)
+      shutdown_index = call_log.index { |c| c.include?('systemctl stop pe-console-services') }
       expect(shutdown_index).not_to be_nil
 
       expect(call_log.index(export_command)).to be < shutdown_index
@@ -625,6 +639,7 @@ describe 'peadm::restore' do
     before(:each) do
       expect_command("umask 0077   && cd /input   && tar -xzf /input/file.tar.gz\n")
       expect_command("systemctl stop pe-console-services pe-nginx pxp-agent pe-puppetserver                pe-orchestration-services puppet pe-puppetdb\n")
+      expect_command(app_services_stop_command).be_called_times(2)
       expect_command("test -f /input/file/rbac/secrets/keys.json   && cp -rp /input/file/rbac/secrets/keys.json /etc/puppetlabs/console-services/conf.d/secrets/   || echo secret ldap key doesnt exist\n")
       expect_command("/opt/puppetlabs/bin/puppet-infrastructure configure --no-recover\n")
     end
