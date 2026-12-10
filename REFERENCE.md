@@ -2352,7 +2352,9 @@ Data type: `Optional[Stdlib::Unixpath]`
 An absolute path to an existing directory on the target. The plan creates a
 new `pe-backup-<timestamp>` folder inside it, which fails if that folder
 already exists. On a database-backed CA the pe-postgres user must be able
-to traverse this directory and its parents.
+to traverse this directory and its parents; the plan checks this first and
+fails, without creating anything, if it can't (for example in a home
+directory). If the backup fails, the plan removes the folder it created.
 
 Default value: `'/tmp'`
 
