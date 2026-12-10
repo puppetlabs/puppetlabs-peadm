@@ -7,6 +7,7 @@ Manual procedures are documented in [recovery.md](recovery.md)
 ## Recover from failed Puppet primary server
 
 1. Promote the replica ([official docs](https://puppet.com/docs/pe/2019.8/dr_configure.html#dr-promote-replica))
+   Before you promote a replica that was added with a peadm release before the one that copies the Code Manager deploy key, check that the key is on it ([Add Replica](../add_replica.md#the-code-manager-deploy-key)).
 2. [Replace missing or failed replica Puppet primary server](#replace-missing-or-failed-replica-puppet-server)
 
 ## Replace missing or failed replica Puppet primary server

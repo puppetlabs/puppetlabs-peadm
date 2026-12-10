@@ -971,7 +971,9 @@ describe 'peadm::migrate' do
       dir = Dir.mktmpdir('pe45912')
       local_key = File.join(dir, File.basename(path))
       File.write(local_key, 'not a real key')
-      allow_download(path).with_targets([old_primary_host]).return do |targets:, **_kwargs|
+      # Into the directory peadm::private_download_dir made private.
+      allow_download(path).with_targets([old_primary_host]).with_destination(Bolt::Project.default_project.downloads + 'code-manager-key')
+                          .return do |targets:, **_kwargs|
         Bolt::ResultSet.new(targets.map { |t| Bolt::Result.new(t, value: { 'path' => local_key }) })
       end
       yield local_key
@@ -1122,6 +1124,92 @@ describe 'peadm::migrate' do
       end
     end
 
+    # The local copy gets the key's own mode, at least 0600; the directory it is
+    # in is made 0700 first, so a key with group or other read bits stays private.
+    it "stops before the backup, downloading nothing, when the Bolt project's downloads directory cannot be made private" do
+      stub_full_flow!
+      stub_code_manager_config!('r10k_remote' => remote, 'r10k_private_key' => key_path)
+      expect_nothing_changed
+      private_dir = Bolt::Project.default_project.downloads + 'code-manager-key'
+      allow(FileUtils).to receive(:mkdir_p).and_call_original
+      allow(FileUtils).to receive(:mkdir_p).with(private_dir, any_args).and_raise(Errno::EACCES, private_dir.to_s)
+      expect_download(key_path).not_be_called
+
+      result = run_plan('peadm::migrate', base_params)
+
+      expect(result.value.kind).to eq('peadm/deploy-key-copy-failed')
+      expect(result.value.msg).to include("could not make the Bolt project's downloads/code-manager-key directory private",
+                                          'Permission denied', 'Nothing has been backed up or installed yet')
+    end
+
+    it "makes the Bolt project's downloads/code-manager-key directory private before it downloads the key" do
+      stub_full_flow!
+      stub_code_manager_config!('r10k_remote' => remote, 'r10k_private_key' => key_path)
+      private_dir = Bolt::Project.default_project.downloads + 'code-manager-key'
+      FileUtils.mkdir_p(private_dir)
+      File.chmod(0o755, private_dir)
+
+      with_downloaded_key do |_local_key|
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+      expect(File.stat(private_dir).mode & 0o777).to eq(0o700)
+    end
+
+    # A message in another locale, or a name from a legacy passwd entry, may not
+    # be valid UTF-8. Stripping it raises, which would replace the plan's own
+    # failure message with an ArgumentError.
+    it 'fails with its own message when the failed command printed text that is not valid UTF-8' do
+      stub_full_flow!
+      stub_code_manager_config!('r10k_remote' => remote, 'r10k_private_key' => key_path)
+      expect_nothing_changed
+
+      with_downloaded_key do |local_key|
+        expect_upload(local_key).with_destination(key_path)
+        expect_failing_command("chmod 0600 #{key_path}", "chmod: caf\xE9\n")
+
+        result = run_plan('peadm::migrate', base_params)
+
+        expect(result.value.kind).to eq('peadm/deploy-key-copy-failed')
+        expect(result.value.msg).to end_with('Error: The command failed with exit code 1: chmod: caf?')
+      end
+    end
+
+    # net-scp's error message is binary (ASCII-8BIT) text, and scp quotes the
+    # path in it. Puppet can't put that next to a UTF-8 path that has a
+    # non-ASCII character, so the message is sanitized first.
+    it 'fails with its own message when the upload fails with a binary error message for a path with a non-ASCII character' do
+      stub_full_flow!
+      path = "/etc/puppetlabs/puppetserver/ssh/cl\u00e9.rsa"
+      stub_code_manager_config!('r10k_remote' => remote, 'r10k_private_key' => path)
+      expect_nothing_changed
+
+      with_downloaded_key(path) do |local_key|
+        allow_upload(local_key).error_with('kind' => 'puppetlabs.tasks/upload-error',
+                                           'msg' => "SCP did not finish successfully (1): scp: #{path}: Read-only file system".b)
+
+        result = run_plan('peadm::migrate', base_params)
+
+        expect(result.value.kind).to eq('peadm/deploy-key-copy-failed')
+        expect(result.value.msg).to include("Could not copy the Code Manager deploy key #{path}", 'Read-only file system')
+      end
+    end
+
+    it 'ends the message with the error when the failed command printed only blank output' do
+      stub_full_flow!
+      stub_code_manager_config!('r10k_remote' => remote, 'r10k_private_key' => key_path)
+      expect_nothing_changed
+
+      with_downloaded_key do |local_key|
+        expect_upload(local_key).with_destination(key_path)
+        expect_failing_command("chmod 0600 #{key_path}", "\n")
+
+        result = run_plan('peadm::migrate', base_params)
+
+        expect(result.value.kind).to eq('peadm/deploy-key-copy-failed')
+        expect(result.value.msg).to end_with('Error: The command failed with exit code 1')
+      end
+    end
+
     it 'deletes the local copy and stops before the backup when the key mode cannot be set' do
       stub_full_flow!
       stub_code_manager_config!('r10k_remote' => remote, 'r10k_private_key' => key_path)
@@ -1187,16 +1275,18 @@ describe 'peadm::migrate' do
       end
     end
 
-    it 'quotes a deploy key path that needs it in the commands, and uploads to the path as is' do
+    # Escaped with stdlib::shell_escape. shellquote wraps a path that has both a '
+    # and a ! in double quotes with a \!, which a shell reads as another path.
+    it 'escapes a deploy key path that needs it in the commands, and uploads to the path as is' do
       stub_full_flow!
-      odd_path = "/etc/puppetlabs/puppetserver/ssh dir/it's.rsa"
+      odd_path = "/etc/puppetlabs/puppetserver/ssh dir/it's!.rsa"
       stub_code_manager_config!('r10k_remote' => remote, 'r10k_private_key' => odd_path)
       expect_install_pe_conf_data("#{prefix}r10k_remote" => remote, "#{prefix}r10k_private_key" => odd_path)
 
       with_downloaded_key(odd_path) do |local_key|
-        expect_command('mkdir -p "/etc/puppetlabs/puppetserver/ssh dir"').with_targets([new_primary_host])
+        expect_command('mkdir -p /etc/puppetlabs/puppetserver/ssh\\ dir').with_targets([new_primary_host])
         expect_upload(local_key).with_destination(odd_path).with_targets([new_primary_host])
-        expect_command(%(chmod 0600 "#{odd_path}")).with_targets([new_primary_host])
+        expect_command("chmod 0600 /etc/puppetlabs/puppetserver/ssh\\ dir/it\\'s\\!.rsa").with_targets([new_primary_host])
 
         expect(run_plan('peadm::migrate', base_params)).to be_ok
       end
@@ -1206,6 +1296,10 @@ describe 'peadm::migrate' do
       'a relative deploy key path' => ['r10k_private_key', 'id-control_repo.rsa'],
       'a deploy key path ending in /' => ['r10k_private_key', '/etc/puppetlabs/puppetserver/ssh/'],
       "a deploy key path with a '..' segment" => ['r10k_private_key', '/etc/puppetlabs/puppetserver/ssh/../key.rsa'],
+      # These would change how the messages that print the path look.
+      'a deploy key path with a tab' => ['r10k_private_key', "/etc/puppetlabs/puppetserver/ssh/id\trsa"],
+      'a deploy key path with an escape sequence' => ['r10k_private_key', "/etc/\e[2Kpuppetlabs/id_rsa"],
+      'a deploy key path with a right-to-left override' => ['r10k_private_key', "/etc/puppetlabs/puppetserver/ssh/id\u202Ersa"],
       'known hosts given as lines of text' => ['r10k_known_hosts', ['github.com ssh-ed25519 AAAAC3Nza']],
       'a known host without a key' => ['r10k_known_hosts', [{ 'name' => 'github.com', 'type' => 'ssh-ed25519' }]],
       'a known host without a type' => ['r10k_known_hosts', [{ 'name' => 'github.com', 'key' => 'AAAAC3Nza' }]],
@@ -1245,7 +1339,7 @@ describe 'peadm::migrate' do
       expect(result.value.kind).to eq('peadm/invalid-code-manager-settings')
       expect(result.value.msg).to eq(
         "These Code Manager settings on #{old_primary_host} have values of the wrong type: " \
-        "#{prefix}r10k_private_key in the PE Master node group (expected an absolute file path with no '..'), " \
+        "#{prefix}r10k_private_key in the PE Master node group (expected an absolute file path with no '..' segment or control character), " \
         "#{prefix}r10k_known_hosts in /etc/puppetlabs/enterprise/conf.d/pe.conf (expected an array of hashes, each with a name, type and key, all non-empty text), " \
         "#{prefix}r10k_git_provider in the PE Master node group (expected 'rugged' or 'shellgit'). " \
         "Nothing has been changed: fix them on #{old_primary_host}, then run peadm::migrate again.",
@@ -1502,6 +1596,16 @@ describe 'peadm::migrate' do
         expect(result.value.kind).to eq('peadm/test')
         expect(File).to exist(downloaded_backup_path)
       end
+    end
+
+    it 'fails with its own message when the failed cleanup printed text that is not valid UTF-8' do
+      stub_full_flow!
+      expect_failing_command(remote_cleanup, "rm: caf\xE9\n")
+
+      result = run_plan('peadm::migrate', base_params)
+
+      expect(result.value.kind).to eq('peadm/backup-cleanup-failed')
+      expect(result.value.msg).to include('(The command failed with exit code 1: rm: caf?)')
     end
 
     it 'gives the output of a failed cleanup on the new primary' do

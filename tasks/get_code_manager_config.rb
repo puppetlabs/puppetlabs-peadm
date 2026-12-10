@@ -7,7 +7,10 @@ require 'openssl'
 require 'puppet'
 
 # Reads the Code Manager settings of the PE Master node group, for
-# peadm::migrate to carry across to the new primary (PE-45912). Prints:
+# peadm::migrate to carry across to the new primary (PE-45912), and for
+# peadm::util::copy_deploy_key, which uses only r10k_private_key of the
+# settings, and the warnings (PE-48752).
+# It prints:
 #
 #   {"_sensitive": {"settings": {...}}, "not_carried": [...], "warnings": [...]}
 #
@@ -27,7 +30,8 @@ require 'puppet'
 # that it read a group that is not named PE Master, which of several groups it
 # used and which it did not, and that several groups could be the PE
 # Infrastructure group. Node group names and ids only. The same lines go to
-# stderr, which Bolt shows only with --stream, so peadm::migrate prints them.
+# stderr, which Bolt shows only with --stream, so peadm::migrate and
+# peadm::util::copy_deploy_key print them.
 #
 # The PE Master node group is found by where it is and what it has (see
 # find_pe_master), and by its name only where that decides between groups or
