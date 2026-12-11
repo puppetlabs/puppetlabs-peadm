@@ -17,8 +17,9 @@
 # storage service commented out of bootstrap.cfg: the host certificate is then
 # signed from the restored CA files, as before 2.8.9. puppet-backup leaves the
 # agent disabled when it fails, so enable it first. If any step of the script
-# fails, bootstrap.cfg is put back as it was, so a re-run still detects the
-# database CA.
+# fails, bootstrap.cfg is put back as it was when the recovery started (still
+# loading the database service, or the recovery stops at once), so a re-run
+# still detects the database CA.
 #
 # That configure run writes bootstrap.cfg from this primary's settings, which
 # can put it on the filesystem backend, and the CA database doesn't know about
@@ -45,9 +46,8 @@ plan peadm::util::recover_certs_restore(
   ResultSet $certs_restore,
   Boolean   $ca_database,
 ) {
-  # Bolt's error message is only "The command failed with exit code N"; the
-  # reason is in puppet-backup's own output. Match on all of it (the signer
-  # error comes before many lines of skipped resources), report its end.
+  # Match on all of puppet-backup's output (the signer error comes before many
+  # lines of skipped resources); report its end.
   $result = $certs_restore.first
   $target = $result.target
   $output = peadm::result_output($result)
@@ -71,8 +71,9 @@ plan peadm::util::recover_certs_restore(
     cp -p "\$bootstrap" "\$bootstrap.peadm-restore"
     # Any failure from here on puts bootstrap.cfg back as it was.
     trap 'mv -f "\$bootstrap.peadm-restore" "\$bootstrap"; echo "\$bootstrap was put back" >&2' EXIT
-    # A hang-up (an SSH drop), interrupt or kill signal exits through it too.
-    trap 'exit 1' HUP INT TERM
+    # So does a signal: SIGPIPE when the connection drops (Bolt runs commands
+    # without a terminal, so there is no hang-up), or HUP, INT or TERM.
+    trap 'exit 1' HUP INT TERM PIPE
     sed -i 's|^\([[:space:]]*puppetlabs\.services\.ca\.database-storage-service/\)|# peadm-restore: \1|' "\$bootstrap"
     if ! grep -q '^# peadm-restore: ' "\$bootstrap"; then
       echo "Could not comment the database CA storage service out of \$bootstrap" >&2
@@ -91,7 +92,7 @@ plan peadm::util::recover_certs_restore(
       echo "puppet-infrastructure configure succeeded but issued no host certificate (\$hostcert)" >&2
       exit 1
     fi
-    trap - EXIT HUP INT TERM
+    trap - EXIT HUP INT TERM PIPE
     rm -f "\$bootstrap.peadm-restore"
     | CMD
   # lint:endignore

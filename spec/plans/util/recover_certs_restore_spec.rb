@@ -1,0 +1,147 @@
+require 'spec_helper'
+require 'open3'
+require 'tmpdir'
+require 'fileutils'
+
+describe 'peadm::util::recover_certs_restore' do
+  include BoltSpec::Plans
+
+  let(:dir) { Dir.mktmpdir('peadm-recover-certs') }
+  let(:bootstrap) { "#{dir}/bootstrap.cfg" }
+  let(:service_line) { "puppetlabs.services.ca.database-storage-service/database-storage-service\n" }
+  let(:original_bootstrap) { "puppetlabs.services.ca.certificate-authority-service/certificate-authority-service\n#{service_line}" }
+  let(:signer_error) do
+    "Exec[generate node cert]/returns: Cannot sign offline with the CA database's signer: psql failed\n"
+  end
+
+  # dash (Debian/Ubuntu /bin/sh, and CI) skips the EXIT trap when a signal
+  # kills the shell, so it is what the signal examples need; bash (RHEL
+  # /bin/sh, macOS) runs it anyway.
+  let(:shell) { File.exist?('/bin/dash') ? '/bin/dash' : '/bin/sh' }
+
+  after(:each) { FileUtils.remove_entry(dir) }
+
+  def failed_restore(output)
+    Bolt::ResultSet.new([Bolt::Result.new(inventory.get_target('primary'), value: { 'stdout' => output, 'stderr' => '', 'exit_code' => 1 },
+                                                                         error: { 'msg' => 'The command failed with exit code 1',
+                                                                                  'kind' => 'puppetlabs.tasks/command-error', 'details' => { 'exit_code' => 1 } })])
+  end
+
+  # Runs the plan with a failed certs restore and returns the plan result and
+  # the recovery script it ran (nil if none).
+  def run_recovery(output: signer_error, ca_database: true)
+    allow_out_message
+    script = nil
+    allow_any_command.return do |targets:, command:, **|
+      script = command
+      Bolt::ResultSet.new(targets.map { |t| Bolt::Result.new(t, value: { 'stdout' => '' }) })
+    end
+    result = run_plan('peadm::util::recover_certs_restore', 'certs_restore' => failed_restore(output), 'ca_database' => ca_database)
+    [result, script]
+  end
+
+  # Runs the recovery script for real under `shell`, with bootstrap.cfg and
+  # the PE commands pointed into a temporary directory. The stub
+  # puppet-infrastructure records the bootstrap.cfg it saw, then exits `rc`
+  # after issuing a host certificate (unless cert: false). With sleep:, it
+  # waits that long first and the script is sent `signal`.
+  def run_script(script, rc: 2, cert: true, sleep: nil, signal: nil, bootstrap_content: original_bootstrap)
+    File.write(bootstrap, bootstrap_content)
+    bin = "#{dir}/bin"
+    FileUtils.mkdir_p(bin)
+    File.write("#{bin}/puppet", <<~SH)
+      #!/bin/sh
+      case "$*" in
+        'agent --enable') echo enabled >> "#{dir}/log" ;;
+        'config print environment') echo production ;;
+        'config print hostcert') echo "#{dir}/hostcert.pem" ;;
+      esac
+    SH
+    File.write("#{bin}/puppet-infrastructure", <<~SH)
+      #!/bin/sh
+      cp "#{bootstrap}" "#{dir}/bootstrap.seen"
+      #{"sleep #{sleep}" if sleep}
+      #{"echo cert > '#{dir}/hostcert.pem'" if cert}
+      exit #{rc}
+    SH
+    # The script uses GNU sed -i; on macOS run BSD sed's equivalent.
+    File.write("#{bin}/sed", <<~SH)
+      #!/bin/sh
+      if [ "$1" = -i ] && [ "$(uname)" = Darwin ]; then shift; exec /usr/bin/sed -i '' "$@"; fi
+      exec /usr/bin/sed "$@"
+    SH
+    Dir.glob("#{bin}/*").each { |f| File.chmod(0o755, f) }
+    local = script.gsub('/etc/puppetlabs/puppetserver/bootstrap.cfg', bootstrap).gsub('/opt/puppetlabs/bin/', "#{bin}/")
+    env = { 'PATH' => "#{bin}:/usr/bin:/bin" }
+    if signal
+      pid = Process.spawn(env, shell, '-c', local, err: File::NULL)
+      sleep 0.1 until File.exist?("#{dir}/bootstrap.seen")
+      Process.kill(signal, pid)
+      Process.wait(pid)
+      $CHILD_STATUS.exitstatus
+    else
+      _out, _err, status = Open3.capture3(env, shell, '-c', local)
+      status.exitstatus
+    end
+  end
+
+  it 'fails with the output, and runs nothing, for any other error' do
+    result, script = run_recovery(output: 'Error: archive is corrupt')
+    expect(result).not_to be_ok
+    expect(result.value.msg).to eq('Restoring the ca and ssl certificates failed on primary: Error: archive is corrupt')
+    expect(script).to be_nil
+  end
+
+  it 'does not recover without a database CA' do
+    result, script = run_recovery(ca_database: false)
+    expect(result).not_to be_ok
+    expect(script).to be_nil
+  end
+
+  # On a real primary the signer error comes before many lines of skipped
+  # resources, past the 600 characters the plan reports.
+  it 'matches the signer error anywhere in a long output' do
+    result, script = run_recovery(output: signer_error + ("Notice: Skipping because of failed dependencies\n" * 40))
+    expect(result).to be_ok
+    expect(script).not_to be_nil
+  end
+
+  context 'the recovery script' do
+    let(:script) { run_recovery.last }
+
+    [2, 0].each do |rc|
+      it "configures with the database CA service commented out and keeps the result when configure exits #{rc}" do
+        expect(run_script(script, rc: rc)).to eq(0)
+        expect(File.read("#{dir}/bootstrap.seen")).to include("# peadm-restore: #{service_line}")
+        expect(File.read("#{dir}/log")).to include('enabled')
+        expect(File.exist?("#{bootstrap}.peadm-restore")).to be false
+      end
+    end
+
+    it 'puts bootstrap.cfg back when configure fails' do
+      expect(run_script(script, rc: 1)).to eq(1)
+      expect(File.read(bootstrap)).to eq(original_bootstrap)
+      expect(File.exist?("#{bootstrap}.peadm-restore")).to be false
+    end
+
+    it 'puts bootstrap.cfg back and fails when configure issues no host certificate' do
+      expect(run_script(script, rc: 2, cert: false)).to eq(1)
+      expect(File.read(bootstrap)).to eq(original_bootstrap)
+    end
+
+    ['TERM', 'HUP'].each do |signal|
+      it "puts bootstrap.cfg back when it is sent #{signal}" do
+        expect(run_script(script, sleep: 2, signal: signal)).not_to eq(0)
+        expect(File.read(bootstrap)).to eq(original_bootstrap)
+        expect(File.exist?("#{bootstrap}.peadm-restore")).to be false
+      end
+    end
+
+    it 'fails, leaving bootstrap.cfg as it was, when it does not load the database CA service' do
+      content = "puppetlabs.services.ca.certificate-authority-service/certificate-authority-service\n"
+      expect(run_script(script, bootstrap_content: content)).to eq(1)
+      expect(File.read(bootstrap)).to eq(content)
+      expect(File.exist?("#{dir}/bootstrap.seen")).to be false
+    end
+  end
+end

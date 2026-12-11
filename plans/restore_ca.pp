@@ -54,9 +54,10 @@ plan peadm::restore_ca(
     # recovery, and puppet-backup may refuse the backup while bootstrap.cfg
     # doesn't load the database service, so each failure says what is left to
     # do by hand.
+    $certname = peadm::certname($target)
     # lint:ignore:strict_indent
     $remaining = @("MSG"/L)
-      The CA was restored on ${target}, but the restore is not finished. Fix \
+      The CA was restored on ${certname}, but the restore is not finished. Fix \
       the reported problem, then on the primary: run `puppet agent -t`, check \
       that /etc/puppetlabs/puppetserver/bootstrap.cfg loads \
       database-storage-service (set the ca_storage_backend classification if \
@@ -80,13 +81,19 @@ plan peadm::restore_ca(
       fail_plan("The PE services did not become ready: ${ready_output} ${remaining}", 'peadm/ca-restore-incomplete')
     }
 
-    $backend = catch_errors() || { run_plan('peadm::util::ca_backend', target => $target) }
-    unless $backend == 'database' {
-      $problem = $backend ? {
-        Error   => "Could not check the CA storage backend: ${backend.message}",
-        default => 'After a Puppet run the primary is still on the filesystem CA backend.',
+    $backend_after_puppet = catch_errors() || { run_plan('peadm::util::ca_backend', target => $target) }
+    if $backend_after_puppet =~ Error {
+      # A failed probe command's reason is in its result, not in the error's
+      # message (which only quotes the probe script).
+      $probe_results = $backend_after_puppet.details['result_set']
+      $probe_problem = $probe_results =~ ResultSet ? {
+        true    => peadm::result_output($probe_results.first, 600),
+        default => $backend_after_puppet.message,
       }
-      fail_plan("${problem} ${remaining}", 'peadm/ca-restore-incomplete')
+      fail_plan("Could not check the CA storage backend: ${probe_problem} ${remaining}", 'peadm/ca-restore-incomplete')
+    }
+    unless $backend_after_puppet == 'database' {
+      fail_plan("After a Puppet run the primary is still on the filesystem CA backend. ${remaining}", 'peadm/ca-restore-incomplete')
     }
 
     # The recovery issued this primary's certificate from the restored CA files,

@@ -174,7 +174,7 @@ describe 'peadm::restore_ca' do
       # Puppet's own output, not Bolt's generic "The task failed with exit code 1".
       runonce: 'The Puppet run failed: Info: Applying Error: Could not retrieve catalog',
       wait: 'The PE services did not become ready: The task failed with exit code 1 and no output',
-      probe: 'Could not check the CA storage backend:',
+      probe: 'Could not check the CA storage backend: Cannot read /etc/puppetlabs/puppetserver/bootstrap.cfg',
       import: 'Importing the CA into the CA database failed: Error: could not import the CA',
     }.each do |step, message|
       it "says what is left to do when the #{step} step fails" do
@@ -234,7 +234,7 @@ describe 'peadm::restore_ca' do
   end
 
   # Without a database CA on this primary there is no CA database to sign
-  # through, so the signer error can't be the PE-48630 case.
+  # through, so this can't be the CA database signer failure.
   it 'does not try to recover on a filesystem-CA primary' do
     result, call_log = run_with(backend: 'filesystem', restore_error: signer_error)
     expect(result).not_to be_ok
