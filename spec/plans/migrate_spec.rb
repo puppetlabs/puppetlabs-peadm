@@ -229,6 +229,10 @@ describe 'peadm::migrate' do
         expect(result.value.msg).to include(
           'new_primary_host new_primary has the certname new.example.com, but Bolt does not reach new.example.com as that target.',
         )
+        expect(result.value.msg).to end_with(
+          'The inventory target must have new.example.com as its name, or as its certname var with new.example.com also set as its alias, ' \
+          'spelled exactly so (Bolt names are case-sensitive), so that Bolt reaches it by that name. Then run the migration again.',
+        )
       end
     end
 

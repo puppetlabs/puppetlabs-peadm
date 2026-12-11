@@ -588,8 +588,8 @@ describe 'peadm::restore' do
             'Make sure the target is a working primary (installed with peadm::install, or converted with peadm::convert) ' \
             'whose peadm::get_peadm_config names it as the primary. ' \
             'The inventory target must have primary as its name, or as its certname var with primary also set as its alias, ' \
-            'spelled exactly so (Bolt names are case-sensitive), so that Bolt reaches it by that name ' \
-            '(with peadm::migrate, pass that target as new_primary_host).',
+            'spelled exactly so (Bolt names are case-sensitive), so that Bolt reaches it by that name. ' \
+            'With peadm::migrate, pass that target as new_primary_host.',
           )
           expect(result.value.details).to include('config_primary' => 'old-primary', 'target' => 'primary', 'certname' => 'primary', 'config_source' => 'backup')
           expect(hosts.uniq).to eq(['primary'])

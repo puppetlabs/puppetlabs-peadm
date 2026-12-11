@@ -91,8 +91,7 @@ plan peadm::restore (
     $target_certname = $migration_target.peadm::certname()
     $config_primary = getvar('cluster.params.primary_host')
     $names_target = $config_primary == $target_certname
-    # Compare the Targets: Bolt resolves names case-sensitively, while == on Strings ignores case.
-    unless $names_target and get_target($config_primary) == $migration_target {
+    unless $names_target and peadm::reaches_as($config_primary, $migration_target) {
       if $cluster_from_backup {
         $config_failure = peadm::sanitize_log_text(
           pick(getvar('_cluster._error.msg'), getvar('_cluster.error'), getvar('_cluster._output'), 'it returned no cluster parameters'),
@@ -104,18 +103,12 @@ plan peadm::restore (
         $config_text = "read from ${target_certname}"
         $config_origin = 'target'
       }
-# lint:ignore:strict_indent
       # In the names-target case, the spelling the configuration uses is the one Bolt must find.
       $fix_name = $names_target ? {
         true    => $config_primary,
         default => $target_certname,
       }
-      $inventory_fix = @("FIX"/L)
-        The inventory target must have ${fix_name} as its name, or as its certname var with ${fix_name} also set as its alias, \
-        spelled exactly so (Bolt names are case-sensitive), so that Bolt reaches it by that name \
-        (with peadm::migrate, pass that target as new_primary_host).
-        |- FIX
-# lint:endignore
+      $inventory_fix = "${peadm::inventory_name_fix($fix_name)} With peadm::migrate, pass that target as new_primary_host."
       if $names_target {
         $mismatch_text = "names ${config_primary} as the primary, which matches the target's certname ${target_certname}, but Bolt does not reach ${config_primary} as the target ${migration_target.name}."
         $remedy = $inventory_fix

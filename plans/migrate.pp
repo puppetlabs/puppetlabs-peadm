@@ -124,18 +124,16 @@ plan peadm::migrate (
   # peadm::restore reaches the new primary by its certname, and refuses the
   # migration when Bolt does not resolve that certname to the new primary's
   # target (PE-48713). Check that here, before anything is backed up or
-  # installed. Compare the Targets: Bolt resolves names case-sensitively,
-  # while == on Strings ignores case.
+  # installed.
   $new_primary_target = get_target($new_primary_host)
   $new_primary_certname = $new_primary_target.peadm::certname()
-  unless get_target($new_primary_certname) == $new_primary_target {
+  unless peadm::reaches_as($new_primary_certname, $new_primary_target) {
 # lint:ignore:strict_indent
     fail_plan(@("MSG"/L), 'peadm/migration-target-mismatch', { 'target' => $new_primary_target.name, 'certname' => $new_primary_certname })
       new_primary_host ${new_primary_target.name} has the certname ${new_primary_certname}, \
       but Bolt does not reach ${new_primary_certname} as that target. \
       peadm::restore reaches the new primary by its certname, so it would refuse the migration after the backup and the PE install. \
-      In the inventory, give the target that certname as its name, or also set the certname as its alias, \
-      spelled exactly as the certname (Bolt names are case-sensitive), then run the migration again.
+      ${peadm::inventory_name_fix($new_primary_certname)} Then run the migration again.
       |- MSG
 # lint:endignore
   }
