@@ -75,7 +75,16 @@ describe 'peadm::util::recover_certs_restore' do
     env = { 'PATH' => "#{bin}:/usr/bin:/bin" }
     if signal
       pid = Process.spawn(env, shell, '-c', local, err: File::NULL)
-      sleep 0.1 until File.exist?("#{dir}/bootstrap.seen")
+      # Wait for configure to start; fail rather than hang if the script exits
+      # before it gets there.
+      deadline = Time.now + 10
+      until File.exist?("#{dir}/bootstrap.seen")
+        if Process.wait(pid, Process::WNOHANG) || Time.now > deadline
+          Process.kill('KILL', pid) unless $CHILD_STATUS&.pid == pid
+          raise 'the recovery script did not reach puppet-infrastructure configure'
+        end
+        sleep 0.1
+      end
       Process.kill(signal, pid)
       Process.wait(pid)
       $CHILD_STATUS.exitstatus
@@ -90,6 +99,14 @@ describe 'peadm::util::recover_certs_restore' do
     expect(result).not_to be_ok
     expect(result.value.msg).to eq('Restoring the ca and ssl certificates failed on primary: Error: archive is corrupt')
     expect(script).to be_nil
+  end
+
+  # The reported end of a long output would miss the error; it comes first.
+  it 'reports the first error ahead of the end of a long output' do
+    output = "Error: Unable to restore the backup: archive is corrupt\n" + ("Notice: Skipping because of failed dependencies\n" * 40)
+    result, = run_recovery(output: output)
+    expect(result.value.msg).to start_with('Restoring the ca and ssl certificates failed on primary: Error: Unable to restore the backup: archive is corrupt ...')
+    expect(result.value.msg).to end_with('Notice: Skipping because of failed dependencies')
   end
 
   it 'does not recover without a database CA' do
@@ -129,7 +146,8 @@ describe 'peadm::util::recover_certs_restore' do
       expect(File.read(bootstrap)).to eq(original_bootstrap)
     end
 
-    ['TERM', 'HUP'].each do |signal|
+    # PIPE is what a dropped Bolt connection delivers (no tty, so no HUP).
+    ['TERM', 'HUP', 'INT', 'PIPE'].each do |signal|
       it "puts bootstrap.cfg back when it is sent #{signal}" do
         expect(run_script(script, sleep: 2, signal: signal)).not_to eq(0)
         expect(File.read(bootstrap)).to eq(original_bootstrap)

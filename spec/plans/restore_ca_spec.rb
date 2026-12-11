@@ -53,13 +53,14 @@ describe 'peadm::restore_ca' do
   # `after_puppet`. `restore_error` makes puppet-backup fail with that text on
   # `error_in`; `fail` names a later step to fail (:recovery, :runonce, :wait,
   # :probe, :import).
-  def run_with(backend: 'database', after_puppet: 'database', restore_error: nil, error_in: 'stderr', fail: nil, plan_params: params)
+  def run_with(backend: 'database', after_puppet: 'database', restore_error: nil, error_in: 'stderr', fail: nil, plan_params: params,
+               puppet_output: "Info: Applying\nError: Could not retrieve catalog")
     call_log = []
     state = :before
     allow_task('peadm::puppet_runonce').return do |targets:, **|
       call_log << :runonce
       state = :after_puppet if state == :recovered
-      Bolt::ResultSet.new(targets.map { |t| (fail == :runonce) ? task_failure(t, "Info: Applying\nError: Could not retrieve catalog") : Bolt::Result.new(t, value: {}) })
+      Bolt::ResultSet.new(targets.map { |t| (fail == :runonce) ? task_failure(t, puppet_output) : Bolt::Result.new(t, value: {}) })
     end
     allow_task('peadm::wait_until_service_ready').return do |targets:, **|
       call_log << :wait
@@ -192,6 +193,23 @@ describe 'peadm::restore_ca' do
       expect(result).not_to be_ok
       expect(result.value.kind).to eq('peadm/ca-restore-incomplete')
       expect(result.value.msg).to start_with('After a Puppet run the primary is still on the filesystem CA backend.')
+      expect(call_log).not_to include(ca_import)
+    end
+
+    # A failed Puppet run reports its error before many lines of skipped
+    # resources; the message shows it ahead of the end of the output.
+    it 'reports the first error of a long failed Puppet run' do
+      long = "Info: Applying\nError: /Stage[main]/Foo/Service[pe-puppetserver]: Failed to start\n" +
+             ("Warning: Skipping because of failed dependencies\n" * 40)
+      result, = run_with(restore_error: signer_error, fail: :runonce, puppet_output: long)
+      expect(result.value.msg).to start_with('The Puppet run failed: Error: /Stage[main]/Foo/Service[pe-puppetserver]: Failed to start ...')
+    end
+
+    # A probe that prints something unexpected fails without a result set.
+    it 'reports why the backend could not be checked after the Puppet run' do
+      result, call_log = run_with(after_puppet: "Welcome\ndatabase", restore_error: signer_error)
+      expect(result.value.kind).to eq('peadm/ca-restore-incomplete')
+      expect(result.value.msg).to start_with('Could not check the CA storage backend: Could not tell whether the CA')
       expect(call_log).not_to include(ca_import)
     end
   end

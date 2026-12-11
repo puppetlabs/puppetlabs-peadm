@@ -11,10 +11,11 @@
 # @param result
 #   A command or task result.
 # @param tail
-#   When given, return the last this many characters of the output (where
-#   the error usually is), prefixed with "..." when cut, and Bolt's error
-#   message when there is no output (a connection failure, or a task that
-#   printed nothing).
+#   When given, return the last this many characters of the output, prefixed
+#   with "..." when cut, and Bolt's error message when there is no output (a
+#   connection failure, or a task that printed nothing). When the cut drops
+#   the first "Error:" message (a Puppet run reports it before many lines of
+#   skipped resources), that message comes first.
 #
 # @return [String] The cleaned-up output.
 function peadm::result_output(
@@ -33,7 +34,16 @@ function peadm::result_output(
       default => $result.error.message,
     }
   } elsif $output.length > $tail {
-    "...${output[-$tail, $tail]}"
+    $end = $output[-$tail, $tail]
+    # The first error, up to the next Puppet log level or 300 characters.
+    $first_error = $output.match(/Error: .{1,300}?(?= (?:Debug|Info|Notice|Warning|Error): |\z)/)
+    if $first_error =~ Undef {
+      "...${end}"
+    } elsif $first_error[0] in $end {
+      "...${end}"
+    } else {
+      "${first_error[0]} ...${end}"
+    }
   } else {
     $output
   }
