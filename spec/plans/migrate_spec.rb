@@ -144,7 +144,7 @@ describe 'peadm::migrate' do
   def stub_full_flow_without_commands!
     allow_out_message
     allow_command('hostname')
-    allow_command('puppet agent --enable')
+    allow_command('/opt/puppetlabs/bin/puppet agent --enable')
     allow_command('rm -rf /tmp/mock-backup.tar.gz /tmp/mock-backup')
     stub_precheck!
     stub_pe_conf_read!
@@ -455,6 +455,31 @@ describe 'peadm::migrate' do
 
       expect(result).not_to be_ok
       expect(result.value.msg).to eq("Can't download the PE installer")
+    end
+  end
+
+  # --------------------------------------------------------------------
+  # PE-49209: the final `puppet agent --enable` must use the full path;
+  # /opt/puppetlabs/bin is not on the non-interactive sudo secure_path on
+  # el-9, so a bare `puppet` exits 127.
+  # --------------------------------------------------------------------
+  describe 'enabling the agent on the new hosts' do
+    it 'runs puppet agent --enable by full path on the new primary' do
+      stub_full_flow!
+      expect_command('/opt/puppetlabs/bin/puppet agent --enable').with_targets([new_primary_host])
+
+      expect(run_plan('peadm::migrate', base_params)).to be_ok
+    end
+
+    it 'runs it by full path on every new host (replica and postgresql hosts included)' do
+      stub_full_flow!
+      all_new = [new_primary_host, 'new_replica', 'new_pg_primary', 'new_pg_replica']
+      expect_command('/opt/puppetlabs/bin/puppet agent --enable').with_targets(all_new)
+
+      params = base_params.merge('replica_host' => 'new_replica',
+                                 'primary_postgresql_host' => 'new_pg_primary',
+                                 'replica_postgresql_host' => 'new_pg_replica')
+      expect(run_plan('peadm::migrate', params)).to be_ok
     end
   end
 

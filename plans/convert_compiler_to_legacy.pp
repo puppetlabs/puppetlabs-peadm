@@ -134,6 +134,7 @@ plan peadm::convert_compiler_to_legacy (
       },
   ])
 
+  # TODO PE-49341: the bare `puppet resource` run_commands in this plan can exit 127 under sudo on el-9; use /opt/puppetlabs/bin/puppet
   if $remove_pdb {
     run_command('puppet resource service puppet ensure=stopped', $convert_legacy_compiler_targets)
     run_command('puppet resource service pe-puppetdb ensure=stopped enable=false', $convert_legacy_compiler_targets)
