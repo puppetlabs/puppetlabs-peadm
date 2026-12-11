@@ -307,9 +307,10 @@ plan peadm::restore (
         | CMD
         unless $certs_restore.ok {
           # Recovers from the CA database signer failure (PE-48630), or fails
-          # the plan with puppet-backup's own output.
+          # the plan with puppet-backup's own output. A recovery is completed
+          # by the puppet_runonce and `ca storage --import` at the end of this
+          # plan.
           run_plan('peadm::util::recover_certs_restore',
-            target        => $primary_target,
             certs_restore => $certs_restore,
             ca_database   => $ca_restore_check == 'restore',
           )

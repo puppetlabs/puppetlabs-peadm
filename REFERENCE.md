@@ -3082,13 +3082,16 @@ Default value: `undef`
 
 ### <a name="peadm--restore_ca"></a>`peadm::restore_ca`
 
-Restores the `certs` scope with `puppet-backup restore`. That also works
-onto a different primary (a replacement for the one the backup came from):
-on a database-backed CA from PE 2025.12.2 / 2026.0.2, puppet-backup can't
-issue this primary's own certificate from the restored CA there (PE-49005),
-so the plan configures the primary again from the restored CA files, puts it
-back on the database CA with a Puppet run, and records the new certificate in
-the CA database.
+Restores the `certs` scope with `puppet-backup restore`, onto the primary the
+backup came from or onto a different (replacement) primary. When the CA is
+stored in the database, puppet-backup from PE 2025.12.2 and 2026.0.2 can't
+issue a different primary's own certificate from the restored CA
+(PE-49005). The plan then configures the primary again from the restored CA
+files, puts it back on the database CA with a Puppet run, and records the new
+certificate in the CA database.
+
+The plan first reads /etc/puppetlabs/puppetserver/bootstrap.cfg to tell where
+the CA is stored, and fails before restoring anything if it can't.
 
 #### Parameters
 
