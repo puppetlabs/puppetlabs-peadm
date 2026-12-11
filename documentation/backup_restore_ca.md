@@ -32,9 +32,15 @@ First copy the backup file, as root, to the primary you are restoring. Put it in
 bolt plan run peadm::restore_ca target=primary2.example.com file_path=/root/ca_backup.tgz
 ```
 
-> **Known issue (PE-49005):** if the backup came from a primary whose CA is stored in the database, restore it only onto that same primary. Restoring it onto a different primary whose CA is also stored in the database fails during `puppet infrastructure configure` with "Cannot sign offline with the CA database's signer", and leaves that primary with most PE services stopped.
+Restore will stop PE services, restore the CA, and then start the PE services. This can take a few minutes. If the restore fails, the plan reports `puppet-backup`'s own error output.
 
-Restore will stop PE services, restore the CA, and then start the PE services. This can take a few minutes.
+You can restore onto the primary the backup came from, or onto a different (replacement) primary. When the CA is stored in the database (PE 2025.12.2, 2026.0.2 and later), `puppet-backup` can't issue a different primary's own certificate from the restored CA: it fails with "Cannot sign offline with the CA database's signer". The plan then handles it, which takes a few minutes longer:
+
+1. It runs `puppet infrastructure configure` again with the database CA storage service commented out of `/etc/puppetlabs/puppetserver/bootstrap.cfg`, so the primary's certificate is issued from the restored CA files. `bootstrap.cfg` is put back if that step fails.
+2. It runs Puppet on the primary, which puts it back on the database CA storage, and waits for the PE services.
+3. It runs `puppetserver ca storage --import`, so the CA database records the new certificate and the next certificate does not reuse its serial number.
+
+If the primary is still on the filesystem CA storage after step 2, the plan stops before step 3 and says so.
 
 Optionally, "recovery_directory" can be specified to change the temporary location where the backup file will be unzipped.
 

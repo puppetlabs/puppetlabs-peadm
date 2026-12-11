@@ -48,10 +48,10 @@ describe 'peadm::restore_ca' do
       call_log << command
       results = targets.map do |target|
         if backend_probe?(command)
-          answer = answers.length > 1 ? answers.shift : answers.first
+          answer = (answers.length > 1) ? answers.shift : answers.first
           Bolt::Result.new(target, value: { 'stdout' => "#{answer}\n" })
         elsif restore_error && command.start_with?('/opt/puppetlabs/bin/puppet-backup restore')
-          error_in == 'stdout' ? failed(target, stdout: restore_error) : failed(target, stderr: restore_error)
+          (error_in == 'stdout') ? failed(target, stdout: restore_error) : failed(target, stderr: restore_error)
         elsif recovery_fails && command.include?(recovery_marker)
           failed(target, stderr: 'Error: configure failed')
         else

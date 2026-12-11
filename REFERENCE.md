@@ -134,7 +134,7 @@ scope) to an archive that peadm::restore_ca can restore.
 * [`peadm::modify_certificate`](#peadm--modify_certificate): Modify the certificate of one or more targets
 * [`peadm::replace_failed_postgresql`](#peadm--replace_failed_postgresql): Replaces a failed PostgreSQL host
 * [`peadm::restore`](#peadm--restore): Restore puppet primary configuration
-* [`peadm::restore_ca`](#peadm--restore_ca)
+* [`peadm::restore_ca`](#peadm--restore_ca): Restore a CA backup made with peadm::backup_ca onto a primary
 * [`peadm::status`](#peadm--status): Return status information from one or more PE clusters in a table format
 * [`peadm::upgrade`](#peadm--upgrade): Upgrade a PEAdm-managed cluster
 * [`peadm::util::init_db_server`](#peadm--util--init_db_server)
@@ -161,6 +161,9 @@ fails the plan before anything has been changed.
 * `peadm::util::db_disable_pglogical`
 * `peadm::util::db_purge`
 * `peadm::util::insert_csr_extension_requests`
+* `peadm::util::recover_certs_restore`: Handle a failed `puppet-backup restore --scope=certs` on a primary:
+recover from the CA database signer failure, or fail with puppet-backup's
+own output.
 * `peadm::util::retrieve_and_upload`
 * `peadm::util::sanitize_pg_pe_conf`
 * `peadm::util::update_classification`: Configure classification
@@ -3079,7 +3082,13 @@ Default value: `undef`
 
 ### <a name="peadm--restore_ca"></a>`peadm::restore_ca`
 
-The peadm::restore_ca class.
+Restores the `certs` scope with `puppet-backup restore`. That also works
+onto a different primary (a replacement for the one the backup came from):
+on a database-backed CA from PE 2025.12.2 / 2026.0.2, puppet-backup can't
+issue this primary's own certificate from the restored CA there (PE-49005),
+so the plan configures the primary again from the restored CA files, puts it
+back on the database CA with a Puppet run, and records the new certificate in
+the CA database.
 
 #### Parameters
 
@@ -3093,19 +3102,19 @@ The following parameters are available in the `peadm::restore_ca` plan:
 
 Data type: `Peadm::SingleTargetSpec`
 
-
+The primary to restore the CA onto.
 
 ##### <a name="-peadm--restore_ca--file_path"></a>`file_path`
 
 Data type: `String`
 
-
+The CA backup archive on the target, as written by peadm::backup_ca.
 
 ##### <a name="-peadm--restore_ca--recovery_directory"></a>`recovery_directory`
 
 Data type: `Optional[String]`
 
-
+Scratch directory puppet-backup unpacks the archive into.
 
 Default value: `'/tmp/peadm_recovery'`
 
