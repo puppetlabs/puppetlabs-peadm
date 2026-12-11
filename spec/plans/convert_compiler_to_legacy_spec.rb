@@ -244,15 +244,15 @@ describe 'peadm::convert_compiler_to_legacy' do
     # failure directions down.
     it 'stops/disables puppet+puppetdb and purges puppetdb when remove_pdb is true (the default)' do
       result = run_with_remove_pdb(nil) do
-        expect_command('puppet resource service puppet ensure=stopped').with_targets(['legacy1']).be_called_times(1)
-        expect_command('puppet resource service pe-puppetdb ensure=stopped enable=false').with_targets(['legacy1']).be_called_times(1)
-        expect_command('puppet resource package pe-puppetdb ensure=purged').with_targets(['legacy1']).be_called_times(1)
-        expect_command('puppet resource user pe-puppetdb ensure=absent').with_targets(['legacy1']).be_called_times(1)
+        expect_command('/opt/puppetlabs/bin/puppet resource service puppet ensure=stopped').with_targets(['legacy1']).be_called_times(1)
+        expect_command('/opt/puppetlabs/bin/puppet resource service pe-puppetdb ensure=stopped enable=false').with_targets(['legacy1']).be_called_times(1)
+        expect_command('/opt/puppetlabs/bin/puppet resource package pe-puppetdb ensure=purged').with_targets(['legacy1']).be_called_times(1)
+        expect_command('/opt/puppetlabs/bin/puppet resource user pe-puppetdb ensure=absent').with_targets(['legacy1']).be_called_times(1)
         expect_command('rm -rf /etc/puppetlabs/puppetdb').with_targets(['legacy1']).be_called_times(1)
         expect_command('rm -rf /var/log/puppetlabs/puppetdb').with_targets(['legacy1']).be_called_times(1)
         expect_command('rm -rf /opt/puppetlabs/server/data/puppetdb').with_targets(['legacy1']).be_called_times(1)
         expect_command('systemctl start pe-puppetserver.service').with_targets(['legacy1']).be_called_times(1)
-        expect_command('puppet resource service puppet ensure=running').with_targets(['legacy1']).be_called_times(1)
+        expect_command('/opt/puppetlabs/bin/puppet resource service puppet ensure=running').with_targets(['legacy1']).be_called_times(1)
       end
 
       expect(result).to be_ok
@@ -260,16 +260,16 @@ describe 'peadm::convert_compiler_to_legacy' do
 
     it 'skips the puppetdb stop/purge commands entirely when remove_pdb is false' do
       result = run_with_remove_pdb(false) do
-        expect_command('puppet resource service puppet ensure=stopped').not_be_called
-        expect_command('puppet resource service pe-puppetdb ensure=stopped enable=false').not_be_called
-        expect_command('puppet resource package pe-puppetdb ensure=purged').not_be_called
-        expect_command('puppet resource user pe-puppetdb ensure=absent').not_be_called
+        expect_command('/opt/puppetlabs/bin/puppet resource service puppet ensure=stopped').not_be_called
+        expect_command('/opt/puppetlabs/bin/puppet resource service pe-puppetdb ensure=stopped enable=false').not_be_called
+        expect_command('/opt/puppetlabs/bin/puppet resource package pe-puppetdb ensure=purged').not_be_called
+        expect_command('/opt/puppetlabs/bin/puppet resource user pe-puppetdb ensure=absent').not_be_called
         expect_command('rm -rf /etc/puppetlabs/puppetdb').not_be_called
         expect_command('rm -rf /var/log/puppetlabs/puppetdb').not_be_called
         expect_command('rm -rf /opt/puppetlabs/server/data/puppetdb').not_be_called
         # The final restart commands are unconditional -- must still fire.
         expect_command('systemctl start pe-puppetserver.service').with_targets(['legacy1']).be_called_times(1)
-        expect_command('puppet resource service puppet ensure=running').with_targets(['legacy1']).be_called_times(1)
+        expect_command('/opt/puppetlabs/bin/puppet resource service puppet ensure=running').with_targets(['legacy1']).be_called_times(1)
       end
 
       expect(result).to be_ok

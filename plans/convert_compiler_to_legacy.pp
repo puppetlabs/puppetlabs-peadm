@@ -134,10 +134,9 @@ plan peadm::convert_compiler_to_legacy (
       },
   ])
 
-  # TODO PE-49341: the bare `puppet resource` run_commands in this plan can exit 127 under sudo on el-9; use /opt/puppetlabs/bin/puppet
   if $remove_pdb {
-    run_command('puppet resource service puppet ensure=stopped', $convert_legacy_compiler_targets)
-    run_command('puppet resource service pe-puppetdb ensure=stopped enable=false', $convert_legacy_compiler_targets)
+    run_command('/opt/puppetlabs/bin/puppet resource service puppet ensure=stopped', $convert_legacy_compiler_targets)
+    run_command('/opt/puppetlabs/bin/puppet resource service pe-puppetdb ensure=stopped enable=false', $convert_legacy_compiler_targets)
   }
 
   run_task('peadm::puppet_runonce', $convert_legacy_compiler_targets)
@@ -146,8 +145,8 @@ plan peadm::convert_compiler_to_legacy (
   run_task('peadm::puppet_runonce', $all_targets)
 
   if $remove_pdb {
-    run_command('puppet resource package pe-puppetdb ensure=purged', $convert_legacy_compiler_targets)
-    run_command('puppet resource user pe-puppetdb ensure=absent', $convert_legacy_compiler_targets)
+    run_command('/opt/puppetlabs/bin/puppet resource package pe-puppetdb ensure=purged', $convert_legacy_compiler_targets)
+    run_command('/opt/puppetlabs/bin/puppet resource user pe-puppetdb ensure=absent', $convert_legacy_compiler_targets)
 
     run_command('rm -rf /etc/puppetlabs/puppetdb', $convert_legacy_compiler_targets)
     run_command('rm -rf /var/log/puppetlabs/puppetdb', $convert_legacy_compiler_targets)
@@ -155,7 +154,7 @@ plan peadm::convert_compiler_to_legacy (
   }
 
   run_command('systemctl start pe-puppetserver.service', $convert_legacy_compiler_targets)
-  run_command('puppet resource service puppet ensure=running', $convert_legacy_compiler_targets)
+  run_command('/opt/puppetlabs/bin/puppet resource service puppet ensure=running', $convert_legacy_compiler_targets)
 
   return("Converted host ${convert_legacy_compiler_targets} to legacy compiler.")
 }
