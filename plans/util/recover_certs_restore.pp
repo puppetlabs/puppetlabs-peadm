@@ -35,9 +35,10 @@
 #   The failed result of `puppet-backup restore --scope=certs` on the primary,
 #   run with `_catch_errors`. The recovery runs on that primary.
 # @param ca_database
-#   Whether the caller restores a database-backed CA here and will put the
-#   primary back on the database CA and re-import it afterwards. Only then is
-#   the signer failure recovered from; otherwise every failure fails the plan.
+#   Whether this primary's CA is database-backed and the caller will put it
+#   back on the database CA and run `puppetserver ca storage --import`
+#   afterwards. Only then is the signer failure recovered from; otherwise every
+#   failure fails the plan.
 #
 # @return [Undef] Only when it recovered; otherwise it fails the plan.
 plan peadm::util::recover_certs_restore(
@@ -45,20 +46,12 @@ plan peadm::util::recover_certs_restore(
   Boolean   $ca_database,
 ) {
   # Bolt's error message is only "The command failed with exit code N"; the
-  # reason is in puppet-backup's own output. Make it a single valid UTF-8 line
-  # without colour codes, so it can be matched and reported.
+  # reason is in puppet-backup's own output. Match on all of it (the signer
+  # error comes before many lines of skipped resources), report its end.
   $result = $certs_restore.first
   $target = $result.target
-  $raw_output = peadm::sanitize_log_text("${result.value['stdout']} ${result.value['stderr']}", 1048576)
-  $output = regsubst($raw_output, /\e\[[0-9;]*m/, '', 'G').strip
-  # A connection failure has no command output; its reason is in the error.
-  if $output.empty {
-    $detail = $result.error.message
-  } elsif $output.length > 600 {
-    $detail = "...${output[-600, 600]}"
-  } else {
-    $detail = $output
-  }
+  $output = peadm::result_output($result)
+  $detail = peadm::result_output($result, 600)
 
   unless $ca_database and $output =~ /Cannot sign offline with the CA database's signer/ {
     fail_plan(
@@ -78,6 +71,8 @@ plan peadm::util::recover_certs_restore(
     cp -p "\$bootstrap" "\$bootstrap.peadm-restore"
     # Any failure from here on puts bootstrap.cfg back as it was.
     trap 'mv -f "\$bootstrap.peadm-restore" "\$bootstrap"; echo "\$bootstrap was put back" >&2' EXIT
+    # A hang-up (an SSH drop), interrupt or kill signal exits through it too.
+    trap 'exit 1' HUP INT TERM
     sed -i 's|^\([[:space:]]*puppetlabs\.services\.ca\.database-storage-service/\)|# peadm-restore: \1|' "\$bootstrap"
     if ! grep -q '^# peadm-restore: ' "\$bootstrap"; then
       echo "Could not comment the database CA storage service out of \$bootstrap" >&2
@@ -96,7 +91,7 @@ plan peadm::util::recover_certs_restore(
       echo "puppet-infrastructure configure succeeded but issued no host certificate (\$hostcert)" >&2
       exit 1
     fi
-    trap - EXIT
+    trap - EXIT HUP INT TERM
     rm -f "\$bootstrap.peadm-restore"
     | CMD
   # lint:endignore

@@ -16,6 +16,8 @@
 
 ### Functions
 
+#### Public Functions
+
 * [`peadm::app_db_opts`](#peadm--app_db_opts): Recovery option names of the app databases that exist for a PE version
 * [`peadm::app_db_secret_services`](#peadm--app_db_secret_services): App database options whose data is encrypted with a service's secret keys, mapped to that service
 * [`peadm::assert_supported_architecture`](#peadm--assert_supported_architecture): Assert that the architecture given is a supported one
@@ -56,6 +58,11 @@ primary_host vs replica_host) the node was passed as.
 * [`peadm::wait_until_service_ready`](#peadm--wait_until_service_ready): A convenience function to help remember port numbers for services and handle running the wait_until_service_ready task
 * [`peadm::warn_group_rules_overwrite`](#peadm--warn_group_rules_overwrite): Fetch and log the PE Infrastructure Agent group's current rules
 before they get overwritten by a classification reassertion
+
+#### Private Functions
+
+* `peadm::result_output`: The output of a command or task result as one valid UTF-8 line
+without colour codes, for matching or for an error message.
 
 ### Data types
 
@@ -3084,7 +3091,7 @@ Default value: `undef`
 
 Restores the `certs` scope with `puppet-backup restore`, onto the primary the
 backup came from or onto a different (replacement) primary. When the CA is
-stored in the database, puppet-backup from PE 2025.12.2 and 2026.0.2 can't
+stored in the database, puppet-backup from PE 2025.12.2 and 2026.0.2 on can't
 issue a different primary's own certificate from the restored CA
 (PE-49005). The plan then configures the primary again from the restored CA
 files, puts it back on the database CA with a Puppet run, and records the new

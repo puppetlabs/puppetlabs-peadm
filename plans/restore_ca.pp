@@ -2,7 +2,7 @@
 #
 # Restores the `certs` scope with `puppet-backup restore`, onto the primary the
 # backup came from or onto a different (replacement) primary. When the CA is
-# stored in the database, puppet-backup from PE 2025.12.2 and 2026.0.2 can't
+# stored in the database, puppet-backup from PE 2025.12.2 and 2026.0.2 on can't
 # issue a different primary's own certificate from the restored CA
 # (PE-49005). The plan then configures the primary again from the restored CA
 # files, puts it back on the database CA with a Puppet run, and records the new
@@ -50,16 +50,18 @@ plan peadm::restore_ca(
 
     # From here the primary has the restored CA and its own new certificate,
     # but bootstrap.cfg may be on the filesystem backend and the CA database
-    # doesn't know that certificate. Re-running this plan can't finish the job
-    # (puppet-backup refuses a database-CA backup while bootstrap.cfg doesn't
-    # load the database service), so any failure says what is left to do.
+    # doesn't know that certificate. Re-running this plan would repeat the
+    # recovery, and puppet-backup may refuse the backup while bootstrap.cfg
+    # doesn't load the database service, so each failure says what is left to
+    # do by hand.
     # lint:ignore:strict_indent
     $remaining = @("MSG"/L)
       The CA was restored on ${target}, but the restore is not finished. Fix \
-      the error above, then on the primary: run `puppet agent -t`, check that \
-      /etc/puppetlabs/puppetserver/bootstrap.cfg loads database-storage-service \
-      (set the ca_storage_backend classification if not), then run \
-      `puppetserver ca storage --import`. Don't run peadm::restore_ca again.
+      the reported problem, then on the primary: run `puppet agent -t`, check \
+      that /etc/puppetlabs/puppetserver/bootstrap.cfg loads \
+      database-storage-service (set the ca_storage_backend classification if \
+      not), then run `puppetserver ca storage --import`. Don't run \
+      peadm::restore_ca again.
       |- MSG
     # lint:endignore
 
@@ -67,16 +69,24 @@ plan peadm::restore_ca(
     # restarts the services.
     $puppet_run = run_task('peadm::puppet_runonce', $target, { '_catch_errors' => true })
     unless $puppet_run.ok {
-      fail_plan("The Puppet run failed: ${puppet_run.first.error.message} ${remaining}", 'peadm/ca-restore-incomplete')
+      $puppet_output = peadm::result_output($puppet_run.first, 600)
+      fail_plan("The Puppet run failed: ${puppet_output} ${remaining}", 'peadm/ca-restore-incomplete')
     }
-    $ready_params = { 'service' => 'all', 'port' => '8140', '_catch_errors' => true }
-    $ready = run_task('peadm::wait_until_service_ready', $target, $ready_params)
+    $ready = run_task('peadm::wait_until_service_ready', $target, {
+        'service' => 'all', 'port' => '8140', '_catch_errors' => true,
+    })
     unless $ready.ok {
-      fail_plan("The PE services did not become ready: ${ready.first.error.message} ${remaining}", 'peadm/ca-restore-incomplete')
+      $ready_output = peadm::result_output($ready.first, 600)
+      fail_plan("The PE services did not become ready: ${ready_output} ${remaining}", 'peadm/ca-restore-incomplete')
     }
 
-    unless run_plan('peadm::util::ca_backend', target => $target) == 'database' {
-      fail_plan("After a Puppet run the primary is still on the filesystem CA backend. ${remaining}", 'peadm/ca-restore-incomplete')
+    $backend = catch_errors() || { run_plan('peadm::util::ca_backend', target => $target) }
+    unless $backend == 'database' {
+      $problem = $backend ? {
+        Error   => "Could not check the CA storage backend: ${backend.message}",
+        default => 'After a Puppet run the primary is still on the filesystem CA backend.',
+      }
+      fail_plan("${problem} ${remaining}", 'peadm/ca-restore-incomplete')
     }
 
     # The recovery issued this primary's certificate from the restored CA files,
@@ -86,9 +96,8 @@ plan peadm::restore_ca(
     out::message('# Re-importing filesystem CA into the CA database')
     $import = run_command('/opt/puppetlabs/bin/puppetserver ca storage --import', $target, { '_catch_errors' => true })
     unless $import.ok {
-      $import_output = peadm::sanitize_log_text("${import.first.value['stdout']} ${import.first.value['stderr']}", 600).strip
-      fail_plan("Importing the CA into the CA database failed: ${import.first.error.message} ${import_output} ${remaining}",
-      'peadm/ca-restore-incomplete')
+      $import_output = peadm::result_output($import.first, 600)
+      fail_plan("Importing the CA into the CA database failed: ${import_output} ${remaining}", 'peadm/ca-restore-incomplete')
     }
   }
 }

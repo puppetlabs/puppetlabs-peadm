@@ -35,8 +35,12 @@ describe 'peadm::restore_ca' do
                                       'kind' => 'puppetlabs.tasks/command-error', 'details' => { 'exit_code' => 1 } })
   end
 
-  def task_failure(target, msg)
-    Bolt::Result.new(target, error: { 'msg' => msg, 'kind' => 'puppetlabs.tasks/task-error', 'details' => {} })
+  # As Bolt reports a failed task: a generic message, with the task's output
+  # (if any) in _output.
+  def task_failure(target, output = nil)
+    value = output ? { '_output' => output } : {}
+    Bolt::Result.new(target, value: value, error: { 'msg' => "The task failed with exit code 1#{' and no output' unless output}",
+                                                    'kind' => 'puppetlabs.tasks/task-error', 'details' => { 'exit_code' => 1 } })
   end
 
   # Runs the plan and returns the plan result and every step run, in order:
@@ -48,23 +52,25 @@ describe 'peadm::restore_ca' do
   # real primary), then `filesystem` until the Puppet run, then
   # `after_puppet`. `restore_error` makes puppet-backup fail with that text on
   # `error_in`; `fail` names a later step to fail (:recovery, :runonce, :wait,
-  # :import).
+  # :probe, :import).
   def run_with(backend: 'database', after_puppet: 'database', restore_error: nil, error_in: 'stderr', fail: nil, plan_params: params)
     call_log = []
     state = :before
     allow_task('peadm::puppet_runonce').return do |targets:, **|
       call_log << :runonce
       state = :after_puppet if state == :recovered
-      Bolt::ResultSet.new(targets.map { |t| (fail == :runonce) ? task_failure(t, 'Puppet run failed with exit code 4') : Bolt::Result.new(t, value: {}) })
+      Bolt::ResultSet.new(targets.map { |t| (fail == :runonce) ? task_failure(t, "Info: Applying\nError: Could not retrieve catalog") : Bolt::Result.new(t, value: {}) })
     end
     allow_task('peadm::wait_until_service_ready').return do |targets:, **|
       call_log << :wait
-      Bolt::ResultSet.new(targets.map { |t| (fail == :wait) ? task_failure(t, 'services not ready after 300 s') : Bolt::Result.new(t, value: {}) })
+      Bolt::ResultSet.new(targets.map { |t| (fail == :wait) ? task_failure(t) : Bolt::Result.new(t, value: {}) })
     end
     allow_any_command.return do |targets:, command:, **|
       call_log << command
       results = targets.map do |target|
-        if backend_probe?(command)
+        if backend_probe?(command) && fail == :probe && state == :after_puppet
+          failed(target, stderr: 'Cannot read /etc/puppetlabs/puppetserver/bootstrap.cfg')
+        elsif backend_probe?(command)
           answer = { before: backend, recovered: 'filesystem', after_puppet: after_puppet }[state]
           Bolt::Result.new(target, value: { 'stdout' => "#{answer}\n" })
         elsif restore_error && command.start_with?('/opt/puppetlabs/bin/puppet-backup restore')
@@ -150,7 +156,7 @@ describe 'peadm::restore_ca' do
       expect(order).to eq(order.sort)
     end
 
-    it "reports puppet-backup's output before recovering" do
+    it "reports puppet-backup's output when recovering" do
       expect_out_message.with_params("puppet-backup reported: #{signer_error.tr("\n", ' ')}")
       run_with(restore_error: signer_error)
     end
@@ -165,9 +171,11 @@ describe 'peadm::restore_ca' do
     # After the recovery, re-running restore_ca can't finish the job, so each
     # later failure says what is left to do by hand.
     {
-      runonce: 'The Puppet run failed: Puppet run failed with exit code 4',
-      wait: 'The PE services did not become ready: services not ready after 300 s',
-      import: 'Importing the CA into the CA database failed: The command failed with exit code 1 Error: could not import the CA',
+      # Puppet's own output, not Bolt's generic "The task failed with exit code 1".
+      runonce: 'The Puppet run failed: Info: Applying Error: Could not retrieve catalog',
+      wait: 'The PE services did not become ready: The task failed with exit code 1 and no output',
+      probe: 'Could not check the CA storage backend:',
+      import: 'Importing the CA into the CA database failed: Error: could not import the CA',
     }.each do |step, message|
       it "says what is left to do when the #{step} step fails" do
         result, call_log = run_with(restore_error: signer_error, fail: step)
@@ -213,6 +221,16 @@ describe 'peadm::restore_ca' do
     expect(result).not_to be_ok
     expect(result.value.kind).to eq('puppetlabs.tasks/connect-error')
     expect(result.value.msg).to eq('Restoring the ca and ssl certificates failed on myserver.example.com: Timed out waiting for the command')
+  end
+
+  # puppet-backup colours its output; the plan matches and reports it without
+  # the colour codes.
+  it 'strips colour codes from the output it matches and reports' do
+    coloured = "\e[1;31m#{signer_error}\e[0m"
+    expect_out_message.with_params("puppet-backup reported: #{signer_error.tr("\n", ' ')}")
+    result, call_log = run_with(restore_error: coloured)
+    expect(result).to be_ok
+    expect(call_log.count { |c| c.is_a?(String) && c.include?(recovery_marker) }).to eq(1)
   end
 
   # Without a database CA on this primary there is no CA database to sign

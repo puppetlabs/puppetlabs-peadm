@@ -34,13 +34,13 @@ bolt plan run peadm::restore_ca target=primary2.example.com file_path=/root/ca_b
 
 Restore will stop PE services, restore the CA, and then start the PE services. This can take a few minutes. The plan first reads `/etc/puppetlabs/puppetserver/bootstrap.cfg` to tell where the CA is stored, and fails before restoring anything if it can't.
 
-You can restore onto the primary the backup came from, or onto a different (replacement) primary. When the CA is stored in the database, `puppet-backup` from PE 2025.12.2 and 2026.0.2 can't issue a different primary's own certificate from the restored CA: it fails with "Cannot sign offline with the CA database's signer". The plan then finishes the restore itself, which takes a few minutes longer:
+You can restore onto the primary the backup came from, or onto a different (replacement) primary. When the CA is stored in the database, `puppet-backup` from PE 2025.12.2 and 2026.0.2 on can't issue a different primary's own certificate from the restored CA: it fails with "Cannot sign offline with the CA database's signer". The plan then finishes the restore itself, which takes a few minutes longer:
 
 1. It runs `puppet infrastructure configure` again with the database CA storage service commented out of `bootstrap.cfg`, so the primary's certificate is issued from the restored CA files. `bootstrap.cfg` is put back if that step fails.
 2. It runs Puppet on the primary, which puts it back on the database CA storage, and waits for the PE services.
 3. It checks that the primary is back on the database CA storage, then runs `puppetserver ca storage --import`, so the CA database records the new certificate and the next certificate does not reuse its serial number.
 
-If the restore fails, the plan reports the failing step's error; for `puppet-backup` itself, that is `puppet-backup`'s own output. PE services may be left stopped. If step 2 or 3 fails, the CA has already been restored: don't run `peadm::restore_ca` again (`puppet-backup` would refuse the backup). Fix the reported error, then run `puppet agent -t` on the primary, check that `bootstrap.cfg` loads `database-storage-service` (set the `ca_storage_backend` classification if not), and run `puppetserver ca storage --import`. The plan's error message lists these steps.
+If the restore fails, the plan reports the failing step's error; for `puppet-backup` itself, that is `puppet-backup`'s own output. PE services may be left stopped. If step 2 or 3 fails, the CA has already been restored: don't run `peadm::restore_ca` again (it would repeat the recovery, and `puppet-backup` may refuse the backup). Fix the reported error, then run `puppet agent -t` on the primary, check that `bootstrap.cfg` loads `database-storage-service` (set the `ca_storage_backend` classification if not), and run `puppetserver ca storage --import`. The plan's error message lists these steps.
 
 Optionally, "recovery_directory" can be specified to change the temporary location where the backup file will be unzipped.
 
