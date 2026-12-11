@@ -109,6 +109,16 @@ describe 'peadm::util::recover_certs_restore' do
     expect(result.value.msg).to end_with('Notice: Skipping because of failed dependencies')
   end
 
+  # A first error longer than 300 characters is cut there, not skipped in
+  # favour of a later one.
+  it 'cuts a long first error rather than reporting a later one first' do
+    long_error = "Error: Could not evaluate #{'x' * 400}"
+    output = "Notice: Applying #{long_error}\nNotice: Skipping\nError: Failed to apply catalog\n" +
+             ("Notice: Skipping because of failed dependencies\n" * 40)
+    result, = run_recovery(output: output)
+    expect(result.value.msg).to start_with("Restoring the ca and ssl certificates failed on primary: #{long_error[0, 307]} ...")
+  end
+
   it 'does not recover without a database CA' do
     result, script = run_recovery(ca_database: false)
     expect(result).not_to be_ok

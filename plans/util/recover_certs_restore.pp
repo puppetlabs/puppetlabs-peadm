@@ -17,9 +17,9 @@
 # storage service commented out of bootstrap.cfg: the host certificate is then
 # signed from the restored CA files, as before 2.8.9. puppet-backup leaves the
 # agent disabled when it fails, so enable it first. If any step of the script
-# fails, bootstrap.cfg is put back as it was when the recovery started (still
-# loading the database service, or the recovery stops at once), so a re-run
-# still detects the database CA.
+# fails, bootstrap.cfg is put back as it was when the recovery started. It
+# loaded the database service then (otherwise the script stops before changing
+# it), so a re-run still detects the database CA.
 #
 # That configure run writes bootstrap.cfg from this primary's settings, which
 # can put it on the filesystem backend, and the CA database doesn't know about

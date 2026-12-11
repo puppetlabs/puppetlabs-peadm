@@ -35,8 +35,10 @@ function peadm::result_output(
     }
   } elsif $output.length > $tail {
     $end = $output[-$tail, $tail]
-    # The first error, up to the next Puppet log level or 300 characters.
-    $first_error = $output.match(/Error: .{1,300}?(?= (?:Debug|Info|Notice|Warning|Error): |\z)/)
+    # The first error message (at the start or after a space, not inside a
+    # word such as "SSLError:"), up to the next Puppet log level or cut at 300
+    # characters.
+    $first_error = $output.match(/(?<=\A| )Error: (?:(?! (?:Debug|Info|Notice|Warning|Error): ).){1,300}/)
     if $first_error =~ Undef {
       "...${end}"
     } elsif $first_error[0] in $end {
