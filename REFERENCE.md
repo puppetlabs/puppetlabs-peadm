@@ -40,6 +40,7 @@ primary_host vs replica_host) the node was passed as.
 * [`peadm::get_node_group_environment`](#peadm--get_node_group_environment): check if a custom PE environment is set in pe.conf
 * [`peadm::get_pe_conf`](#peadm--get_pe_conf)
 * [`peadm::get_targets`](#peadm--get_targets): Accept undef or a SingleTargetSpec, and return an Array[Target, 1, 0]. This differs from get_target() in that:   - It returns an Array[Target
+* [`peadm::inventory_name_fix`](#peadm--inventory_name_fix): The inventory change that lets Bolt reach a target by a given name
 * [`peadm::log_plan_parameters`](#peadm--log_plan_parameters)
 * [`peadm::migration_opts_default`](#peadm--migration_opts_default)
 * [`peadm::module_version`](#peadm--module_version)
@@ -48,6 +49,7 @@ primary_host vs replica_host) the node was passed as.
 * [`peadm::pe_db_names`](#peadm--pe_db_names)
 * [`peadm::pe_version_known`](#peadm--pe_version_known): Whether a PE version string can be used to decide which databases exist
 * [`peadm::plan_step`](#peadm--plan_step)
+* [`peadm::reaches_as`](#peadm--reaches_as): Whether Bolt reaches the given name as the given target
 * [`peadm::recovery_opts_all`](#peadm--recovery_opts_all)
 * [`peadm::recovery_opts_default`](#peadm--recovery_opts_default)
 * [`peadm::sanitize_log_text`](#peadm--sanitize_log_text): Makes arbitrary external text safe to interpolate into a single log line.
@@ -961,6 +963,28 @@ Data type: `Optional[Integer[1,1]]`
 
 
 
+### <a name="peadm--inventory_name_fix"></a>`peadm::inventory_name_fix`
+
+Type: Puppet Language
+
+The remediation sentence that peadm::migrate and peadm::restore print when
+Bolt does not reach the new primary by its certname (see
+peadm::reaches_as). Each plan adds what to do next. (PE-48713)
+
+#### `peadm::inventory_name_fix(String[1] $name)`
+
+The remediation sentence that peadm::migrate and peadm::restore print when
+Bolt does not reach the new primary by its certname (see
+peadm::reaches_as). Each plan adds what to do next. (PE-48713)
+
+Returns: `String`
+
+##### `name`
+
+Data type: `String[1]`
+
+The name Bolt must reach the target by, spelled as it must be in the inventory.
+
 ### <a name="peadm--log_plan_parameters"></a>`peadm::log_plan_parameters`
 
 Type: Puppet Language
@@ -1100,6 +1124,38 @@ Data type: `String`
 Data type: `Callable`
 
 
+
+### <a name="peadm--reaches_as"></a>`peadm::reaches_as`
+
+Type: Puppet Language
+
+Bolt looks a name up in the inventory case-sensitively, by target name or
+alias, while == on two Strings in the Puppet language ignores case. So this
+compares the Targets: a name that differs from the target's name or alias
+only in case is not the target. Used by peadm::migrate and peadm::restore to
+check that Bolt reaches the new primary by its certname (PE-48713).
+
+#### `peadm::reaches_as(String[1] $name, Target $target)`
+
+Bolt looks a name up in the inventory case-sensitively, by target name or
+alias, while == on two Strings in the Puppet language ignores case. So this
+compares the Targets: a name that differs from the target's name or alias
+only in case is not the target. Used by peadm::migrate and peadm::restore to
+check that Bolt reaches the new primary by its certname (PE-48713).
+
+Returns: `Boolean`
+
+##### `name`
+
+Data type: `String[1]`
+
+The name Bolt must resolve, such as a certname.
+
+##### `target`
+
+Data type: `Target`
+
+The target the name must resolve to.
 
 ### <a name="peadm--recovery_opts_all"></a>`peadm::recovery_opts_all`
 
@@ -2802,7 +2858,10 @@ The existing PE primary server that will be migrated from
 
 Data type: `Peadm::SingleTargetSpec`
 
-The new server that will become the PE primary server
+The new server that will become the PE primary server.
+Bolt must reach it by its certname: give the target that certname as its name, or set its
+certname var and also add the certname as its alias, spelled exactly as the certname (Bolt names are case-sensitive).
+The plan checks this before it connects to any host.
 
 ##### <a name="-peadm--migrate--upgrade_version"></a>`upgrade_version`
 
@@ -3047,7 +3106,9 @@ This should be the primary puppetserver for the puppet cluster
 
 Data type: `Enum['recovery', 'recovery-db', 'custom', 'migration']`
 
-Choose from `recovery`, `recovery-db`, `custom` and `migration`
+Choose from `recovery`, `recovery-db`, `custom` and `migration`.
+`migration` restores onto a new primary: the plan fails if the cluster configuration does not name the target (its certname) as the primary,
+or names it by a name Bolt does not resolve to the target.
 
 Default value: `'recovery'`
 
