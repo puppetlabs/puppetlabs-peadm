@@ -1,4 +1,5 @@
 require 'spec_helper'
+require 'English'
 require 'open3'
 require 'tmpdir'
 require 'fileutils'
@@ -10,13 +11,15 @@ describe 'peadm::util::recover_certs_restore' do
   let(:bootstrap) { "#{dir}/bootstrap.cfg" }
   let(:service_line) { "puppetlabs.services.ca.database-storage-service/database-storage-service\n" }
   let(:original_bootstrap) { "puppetlabs.services.ca.certificate-authority-service/certificate-authority-service\n#{service_line}" }
+  # What the stub configure writes on success, as a real one does.
+  let(:configured_bootstrap) { "puppetlabs.services.ca.certificate-authority-service/certificate-authority-service\n# written by configure\n" }
   let(:signer_error) do
     "Exec[generate node cert]/returns: Cannot sign offline with the CA database's signer: psql failed\n"
   end
 
-  # dash (Debian/Ubuntu /bin/sh, and CI) skips the EXIT trap when a signal
-  # kills the shell, so it is what the signal examples need; bash (RHEL
-  # /bin/sh, macOS) runs it anyway.
+  # dash (Debian/Ubuntu /bin/sh, CI and macOS) skips the EXIT trap when a
+  # signal kills the shell, so the signal examples need it; bash (RHEL
+  # /bin/sh) runs the trap anyway, so they would pass without the signal trap.
   let(:shell) { File.exist?('/bin/dash') ? '/bin/dash' : '/bin/sh' }
 
   after(:each) { FileUtils.remove_entry(dir) }
@@ -43,8 +46,9 @@ describe 'peadm::util::recover_certs_restore' do
   # Runs the recovery script for real under `shell`, with bootstrap.cfg and
   # the PE commands pointed into a temporary directory. The stub
   # puppet-infrastructure records the bootstrap.cfg it saw, then exits `rc`
-  # after issuing a host certificate (unless cert: false). With sleep:, it
-  # waits that long first and the script is sent `signal`.
+  # after issuing a host certificate (unless cert: false) and, on success,
+  # rewriting bootstrap.cfg. With sleep:, it waits that long first and the
+  # script is sent `signal`.
   def run_script(script, rc: 2, cert: true, sleep: nil, signal: nil, bootstrap_content: original_bootstrap)
     File.write(bootstrap, bootstrap_content)
     bin = "#{dir}/bin"
@@ -62,6 +66,7 @@ describe 'peadm::util::recover_certs_restore' do
       cp "#{bootstrap}" "#{dir}/bootstrap.seen"
       #{"sleep #{sleep}" if sleep}
       #{"echo cert > '#{dir}/hostcert.pem'" if cert}
+      #{"printf '%s' '#{configured_bootstrap}' > '#{bootstrap}'" if [0, 2].include?(rc)}
       exit #{rc}
     SH
     # The script uses GNU sed -i; on macOS run BSD sed's equivalent.
@@ -119,6 +124,15 @@ describe 'peadm::util::recover_certs_restore' do
     expect(result.value.msg).to start_with("Restoring the ca and ssl certificates failed on primary: #{long_error[0, 307]} ...")
   end
 
+  # An error already in the reported end isn't repeated in front of it.
+  it 'does not repeat an error that is already in the end of the output' do
+    output = ("Notice: Applying\n" * 60) + 'Error: Unable to restore the backup: archive is corrupt'
+    result, = run_recovery(output: output)
+    detail = result.value.msg.delete_prefix('Restoring the ca and ssl certificates failed on primary: ')
+    expect(detail).to start_with('...')
+    expect(detail.scan('Error: Unable to restore').size).to eq(1)
+  end
+
   it 'does not recover without a database CA' do
     result, script = run_recovery(ca_database: false)
     expect(result).not_to be_ok
@@ -141,6 +155,8 @@ describe 'peadm::util::recover_certs_restore' do
         expect(run_script(script, rc: rc)).to eq(0)
         expect(File.read("#{dir}/bootstrap.seen")).to include("# peadm-restore: #{service_line}")
         expect(File.read("#{dir}/log")).to include('enabled')
+        # configure's bootstrap.cfg stays; the Puppet run afterwards fixes it.
+        expect(File.read(bootstrap)).to eq(configured_bootstrap)
         expect(File.exist?("#{bootstrap}.peadm-restore")).to be false
       end
     end
@@ -159,6 +175,7 @@ describe 'peadm::util::recover_certs_restore' do
     # PIPE is what a dropped Bolt connection delivers (no tty, so no HUP).
     ['TERM', 'HUP', 'INT', 'PIPE'].each do |signal|
       it "puts bootstrap.cfg back when it is sent #{signal}" do
+        skip 'needs /bin/dash: under bash this passes even without the signal trap' unless File.exist?('/bin/dash')
         expect(run_script(script, sleep: 2, signal: signal)).not_to eq(0)
         expect(File.read(bootstrap)).to eq(original_bootstrap)
         expect(File.exist?("#{bootstrap}.peadm-restore")).to be false
