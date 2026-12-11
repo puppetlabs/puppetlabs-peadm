@@ -462,6 +462,17 @@ describe 'peadm::migrate' do
 
       expect(run_plan('peadm::migrate', base_params)).to be_ok
     end
+
+    it 'runs it by full path on every new host (replica and postgresql hosts included)' do
+      stub_full_flow!
+      all_new = [new_primary_host, 'new_replica', 'new_pg_primary', 'new_pg_replica']
+      expect_command('/opt/puppetlabs/bin/puppet agent --enable').with_targets(all_new)
+
+      params = base_params.merge('replica_host' => 'new_replica',
+                                 'primary_postgresql_host' => 'new_pg_primary',
+                                 'replica_postgresql_host' => 'new_pg_replica')
+      expect(run_plan('peadm::migrate', params)).to be_ok
+    end
   end
 
   # --------------------------------------------------------------------
