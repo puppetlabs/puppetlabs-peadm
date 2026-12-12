@@ -20,6 +20,8 @@ describe 'peadm::util::sanitize_pg_pe_conf ' do
     uploaded = nil
     allow_any_upload.return do |targets:, source:, destination:, **|
       uploaded = JSON.parse(File.read(source))
+      # Back to the node it was read from, never the primary.
+      expect(targets.map(&:name)).to eq(['db1'])
       expect(destination).to eq('/etc/puppetlabs/enterprise/conf.d/pe.conf')
       Bolt::ResultSet.new(targets.map { |t| Bolt::Result.new(t, value: {}) })
     end
