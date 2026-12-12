@@ -60,6 +60,25 @@ describe 'peadm::upgrade' do
                     'version' => '2021.7.9')).to be_ok
   end
 
+  # PE-48666: an unreadable pe_build must stop the upgrade before it starts,
+  # naming the file and the primary, not fail with a type error at the end.
+  it 'fails before upgrading anything when the primary has no readable pe_build' do
+    allow_standard_non_returning_calls
+    expect_task('peadm::read_file')
+      .with_params('path' => '/opt/puppetlabs/server/pe_build')
+      .always_return({ 'content' => nil, 'error' => 'File does not exist or is not readable' })
+    allow_task('peadm::read_file').with_params('path' => '/etc/puppetlabs/enterprise/conf.d/pe.conf').always_return({ 'content' => '{}' })
+    allow_task('peadm::cert_data').return_for_targets('primary' => trusted_primary)
+    expect_task('peadm::check_pe_master_rules').always_return(pe_rule_check)
+    expect_task('peadm::pe_install').not_be_called
+
+    result = run_plan('peadm::upgrade', 'primary_host' => 'primary', 'version' => '2021.7.9')
+
+    expect(result).not_to be_ok
+    expect(result.value.kind).to eq('peadm/file-not-readable')
+    expect(result.value.msg).to start_with('Could not read /opt/puppetlabs/server/pe_build on primary: File does not exist or is not readable.')
+  end
+
   it 'runs with a primary, compilers, but no replica' do
     allow_standard_non_returning_calls
     expect_task('peadm::get_group_rules').return_for_targets('primary' => { '_output' => '{"rules": []}' }).be_called_times(2)
