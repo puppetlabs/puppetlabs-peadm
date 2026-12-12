@@ -16,6 +16,8 @@
 
 ### Functions
 
+#### Public Functions
+
 * [`peadm::app_db_opts`](#peadm--app_db_opts): Recovery option names of the app databases that exist for a PE version
 * [`peadm::app_db_secret_services`](#peadm--app_db_secret_services): App database options whose data is encrypted with a service's secret keys, mapped to that service
 * [`peadm::assert_supported_architecture`](#peadm--assert_supported_architecture): Assert that the architecture given is a supported one
@@ -56,6 +58,11 @@ primary_host vs replica_host) the node was passed as.
 * [`peadm::wait_until_service_ready`](#peadm--wait_until_service_ready): A convenience function to help remember port numbers for services and handle running the wait_until_service_ready task
 * [`peadm::warn_group_rules_overwrite`](#peadm--warn_group_rules_overwrite): Fetch and log the PE Infrastructure Agent group's current rules
 before they get overwritten by a classification reassertion
+
+#### Private Functions
+
+* `peadm::read_file_content`: The content of a file read with the peadm::read_file task, or fail
+the plan with a message that names the file and the node.
 
 ### Data types
 

@@ -11,14 +11,17 @@ plan peadm::util::sanitize_pg_pe_conf (
   run_task('peadm::read_file', $targets,
     path => $path,
   ).map |$result| {
-    out::message("Sanitizing pe.conf on ${result.value}")
-    # TODO PE-48666: content is null when the file is missing; fail with a message naming it.
-    $sanitized = $result.value['content'].parsejson() + {
+    # Log the node only: pe.conf can hold credentials.
+    out::message("Sanitizing pe.conf on ${result.target.peadm::certname()}")
+    $content = peadm::read_file_content(
+      $result,
+      $path,
+      'Check that this node is a PE-PostgreSQL server with Puppet Enterprise installed.',
+    )
+    $sanitized = $content.parsejson() + {
       'puppet_enterprise::puppet_master_host' => $primary_target.peadm::certname(),
       'puppet_enterprise::puppetdb_database_host'      => $result.target.peadm::certname(),
     }
-
-    out::message("Sanitized ${sanitized}")
 
     # Return the result of file_content_upload. There is only one target
     peadm::file_content_upload(stdlib::to_json_pretty($sanitized), $path, $result.target)[0]

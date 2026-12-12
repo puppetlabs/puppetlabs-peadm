@@ -302,4 +302,25 @@ describe 'peadm::convert' do
       expect(result.value.msg).to match(%r{inconsistent availability group state})
     end
   end
+
+  # PE-48666: a primary whose pe_version can't be read must fail naming the
+  # file and the node, not with a chomp type error.
+  context 'when the primary has no readable pe_version' do
+    it 'fails naming the file and the primary' do
+      allow_out_message
+      allow_any_command
+      allow_apply
+      allow_any_task
+      allow_task('peadm::cert_data').return_for_targets('primary' => trustedjson)
+      allow_task('peadm::read_file').with_params('path' => '/etc/puppetlabs/enterprise/conf.d/pe.conf').always_return({ 'content' => '{}' })
+      expect_task('peadm::read_file').with_params('path' => '/opt/puppetlabs/server/pe_version').always_return({ 'content' => nil, 'error' => 'File does not exist or is not readable' })
+
+      result = run_plan('peadm::convert', 'primary_host' => 'primary')
+
+      expect(result).not_to be_ok
+      expect(result.value.kind).to eq('peadm/file-not-readable')
+      expect(result.value.msg).to start_with('Could not read /opt/puppetlabs/server/pe_version on primary: File does not exist or is not readable.')
+      expect(result.value.msg).to include('Puppet Enterprise is installed')
+    end
+  end
 end

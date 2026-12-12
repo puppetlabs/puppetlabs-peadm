@@ -172,9 +172,12 @@ plan peadm::upgrade (
   }.keys
 
   # Determine PE version currently installed on primary
-  $current_pe_version = run_task('peadm::read_file', $primary_target,
-    path => '/opt/puppetlabs/server/pe_build',
-  ).first['content']
+  $pe_build_path = '/opt/puppetlabs/server/pe_build'
+  $current_pe_version = peadm::read_file_content(
+    run_task('peadm::read_file', $primary_target, path => $pe_build_path)[0],
+    $pe_build_path,
+    'Check that Puppet Enterprise is installed on that node.',
+  )
 
   # Ensure needed trusted facts are available
   if $cert_extensions.any |$_,$cert| {

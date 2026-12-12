@@ -4,17 +4,49 @@ describe 'peadm::util::sanitize_pg_pe_conf ' do
   # Include the BoltSpec library functions
   include BoltSpec::Plans
 
-  let(:pe_conf_json) do
-    JSON.parse File.read(File.expand_path(File.join(fixtures, 'plans', 'pe_conf.json')))
+  # The task returns pe.conf as a JSON string; the plan adds the primary and
+  # database hosts, uploads it back, and logs only the node, not pe.conf
+  # (which can hold credentials).
+  it 'merges the primary and database hosts into the pe.conf it read' do
+    # An out::message stub only proves its own message was sent; BoltSpec
+    # ignores other messages. Record them all to prove pe.conf isn't logged.
+    messages = []
+    allow(executor).to receive(:publish_event).and_wrap_original do |original, event|
+      messages << event[:message] if event[:type] == :message
+      original.call(event)
+    end
+    allow_any_out_message
+    expect_task('peadm::read_file').always_return('content' => '{"foo":"bar","db_password":"s3cret"}')
+    uploaded = nil
+    allow_any_upload.return do |targets:, source:, destination:, **|
+      uploaded = JSON.parse(File.read(source))
+      # Back to the node it was read from, never the primary.
+      expect(targets.map(&:name)).to eq(['db1'])
+      expect(destination).to eq('/etc/puppetlabs/enterprise/conf.d/pe.conf')
+      Bolt::ResultSet.new(targets.map { |t| Bolt::Result.new(t, value: {}) })
+    end
+
+    expect(run_plan('peadm::util::sanitize_pg_pe_conf', 'targets' => 'db1', 'primary_host' => 'primary')).to be_ok
+    expect(uploaded).to eq('foo' => 'bar',
+                           'db_password' => 's3cret',
+                           'puppet_enterprise::puppet_master_host' => 'primary',
+                           'puppet_enterprise::puppetdb_database_host' => 'db1')
+    expect(messages).to eq(['Sanitizing pe.conf on db1'])
   end
 
-  it 'Runs' do
+  # PE-48666: a node without pe.conf (not a PE-PostgreSQL server, or PE not
+  # installed) must fail naming the file and the node, not with a JSON parse
+  # error.
+  it 'fails naming the file and the node when pe.conf cannot be read' do
     allow_any_out_message
-    #  1) peadm::util::sanitize_pg_pe_conf  Runs
-    # Failure/Error: expect(run_plan('peadm::util::sanitize_pg_pe_conf', 'targets' => 'foo,bar', 'primary_host' => 'pe-server-d8b317-0.us-west1-a.c.davidsand.internal')).to be_ok
-    # expected `#<Bolt::PlanResult:0x00007fd37d94b8a0 @value=#<Bolt::PAL::PALError: undefined method `start_with?' for #<Hash:0x00007fd36e30b350>>, @status="failure">.ok?` to be truthy, got false
-    pending('a lack of support for functions requires a workaround to be written')
-    expect_task('peadm::read_file').always_return('content' => pe_conf_json)
-    expect(run_plan('peadm::util::sanitize_pg_pe_conf', 'targets' => 'foo,bar', 'primary_host' => 'pe-server-d8b317-0.us-west1-a.c.davidsand.internal')).to be_ok
+    expect_task('peadm::read_file').always_return({ 'content' => nil, 'error' => 'File does not exist or is not readable' })
+
+    result = run_plan('peadm::util::sanitize_pg_pe_conf', 'targets' => 'db1', 'primary_host' => 'primary')
+
+    expect(result).not_to be_ok
+    expect(result.value.kind).to eq('peadm/file-not-readable')
+    expect(result.value.msg).to start_with('Could not read /etc/puppetlabs/enterprise/conf.d/pe.conf on db1: File does not exist or is not readable.')
+    expect(result.value.msg).to include('PE-PostgreSQL')
+    expect(result.value.details).to include('path' => '/etc/puppetlabs/enterprise/conf.d/pe.conf', 'target' => 'db1')
   end
 end
