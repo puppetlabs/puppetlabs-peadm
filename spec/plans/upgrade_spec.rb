@@ -77,6 +77,7 @@ describe 'peadm::upgrade' do
     expect(result).not_to be_ok
     expect(result.value.kind).to eq('peadm/file-not-readable')
     expect(result.value.msg).to start_with('Could not read /opt/puppetlabs/server/pe_build on primary: File does not exist or is not readable.')
+    expect(result.value.msg).to include('Puppet Enterprise is installed')
   end
 
   it 'runs with a primary, compilers, but no replica' do

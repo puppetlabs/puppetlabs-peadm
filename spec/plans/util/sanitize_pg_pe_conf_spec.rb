@@ -4,16 +4,19 @@ describe 'peadm::util::sanitize_pg_pe_conf ' do
   # Include the BoltSpec library functions
   include BoltSpec::Plans
 
-  let(:pe_conf_json) do
-    JSON.parse File.read(File.expand_path(File.join(fixtures, 'plans', 'pe_conf.json')))
-  end
-
   # The task returns pe.conf as a JSON string; the plan adds the primary and
   # database hosts, uploads it back, and logs only the node, not pe.conf
   # (which can hold credentials).
   it 'merges the primary and database hosts into the pe.conf it read' do
-    expect_out_message.with_params('Sanitizing pe.conf on db1')
-    expect_task('peadm::read_file').always_return('content' => '{"foo":"bar"}')
+    # An out::message stub only proves its own message was sent; BoltSpec
+    # ignores other messages. Record them all to prove pe.conf isn't logged.
+    messages = []
+    allow(executor).to receive(:publish_event).and_wrap_original do |original, event|
+      messages << event[:message] if event[:type] == :message
+      original.call(event)
+    end
+    allow_any_out_message
+    expect_task('peadm::read_file').always_return('content' => '{"foo":"bar","db_password":"s3cret"}')
     uploaded = nil
     allow_any_upload.return do |targets:, source:, destination:, **|
       uploaded = JSON.parse(File.read(source))
@@ -23,8 +26,10 @@ describe 'peadm::util::sanitize_pg_pe_conf ' do
 
     expect(run_plan('peadm::util::sanitize_pg_pe_conf', 'targets' => 'db1', 'primary_host' => 'primary')).to be_ok
     expect(uploaded).to eq('foo' => 'bar',
+                           'db_password' => 's3cret',
                            'puppet_enterprise::puppet_master_host' => 'primary',
                            'puppet_enterprise::puppetdb_database_host' => 'db1')
+    expect(messages).to eq(['Sanitizing pe.conf on db1'])
   end
 
   # PE-48666: a node without pe.conf (not a PE-PostgreSQL server, or PE not
