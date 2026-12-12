@@ -167,6 +167,43 @@ describe 'peadm::add_replica' do
       expect(provision_attempts).to eq(2)
     end
 
+    it 'retries provision_replica after the primary run is stopped and agents report connect-error' do
+      allow_standard_non_returning_calls
+      expect_task('peadm::code_manager_enabled').always_return(code_manager_enabled)
+      expect_task('peadm::get_peadm_config').always_return(cfg)
+      expect_task('peadm::cert_data').always_return(certdata).be_called_times(4)
+      expect_task('peadm::cert_valid_status').always_return(certstatus)
+      expect_task('package').always_return({ 'status' => 'uninstalled' })
+      expect_plan('peadm::util::copy_file').be_called_times(5)
+
+      # Output captured from CI (puppetlabs-peadm#777, Test Migration,
+      # 2026.0.3 large-with-dr): the first Puppet run on the primary is
+      # stopped mid-job and the follow-up enable_agent task then finds both
+      # nodes disconnected from the PCP broker.
+      provision_attempts = 0
+      expect_task('peadm::provision_replica').be_called_times(3).return do |targets:, params:, **_kwargs|
+        results = targets.map do |target|
+          if params['action'] == 'provision' && (provision_attempts += 1) == 1
+            Bolt::Result.new(target,
+                              error: { 'msg' => 'The task failed with exit code 1', 'kind' => 'bolt/error' },
+                              message: "[Error]: Overall job status: stopped...\n" \
+                                       "[Error]: An error has occurred while running orchestrated task.\n" \
+                                       "\tMessage: This node (replica) is either disconnected or does not have " \
+                                       "a connection type that supports running tasks/plans.\n" \
+                                       "\tKind: puppetlabs.tasks/connect-error")
+          else
+            Bolt::Result.new(target, value: {})
+          end
+        end
+        Bolt::ResultSet.new(results)
+      end
+
+      expect_out_verbose.with_params('Current config is...')
+      expect_out_verbose.with_params('Updating classification to...')
+      expect(run_plan('peadm::add_replica', params)).to be_ok
+      expect(provision_attempts).to eq(2)
+    end
+
     it 'gives up after exhausting retries when the transient orchestrator error persists' do
       allow_standard_non_returning_calls
       expect_task('peadm::code_manager_enabled').always_return(code_manager_enabled)

@@ -195,7 +195,11 @@ plan peadm::add_replica(
   # variant of the same race surfaces as "Connection refused"/"Failed to
   # open TCP connection" on port 8143 -- the orchestration service hasn't
   # started listening yet when provision_replica's own internal CLI tries
-  # to reach it. Retry a bounded number of times to ride out either race;
+  # to reach it. A third variant ends the first Puppet run on the primary
+  # with "Overall job status: stopped", after which the installer's
+  # enable_agent step fails with "puppetlabs.tasks/connect-error" because the
+  # primary and replica have not yet reconnected to the restarted PCP broker.
+  # Retry a bounded number of times to ride out any of these races;
   # any other failure (e.g. a bad token, or a genuine provisioning error)
   # is not retried and surfaces on the first attempt.
   #
@@ -216,7 +220,7 @@ plan peadm::add_replica(
       true    => $memo.error_set.first.value['_output'],
       default => undef,
     }
-    $prior_is_transient = ($prior_output =~ String[1]) and ($prior_output =~ /ConnectionClosedException|puppetlabs\.orchestrator\/unknown-error|Connection refused|Failed to open TCP connection/)
+    $prior_is_transient = ($prior_output =~ String[1]) and ($prior_output =~ /ConnectionClosedException|puppetlabs\.orchestrator\/unknown-error|Connection refused|Failed to open TCP connection|puppetlabs\.tasks\/connect-error/)
 
     if $memo =~ NotUndef and ($memo.ok or !$prior_is_transient) {
       $memo
@@ -279,7 +283,7 @@ plan peadm::add_replica(
       true    => $memo.error_set.first.value['_output'],
       default => undef,
     }
-    $prior_is_transient = ($prior_output =~ String[1]) and ($prior_output =~ /ConnectionClosedException|puppetlabs\.orchestrator\/unknown-error|Connection refused|Failed to open TCP connection/)
+    $prior_is_transient = ($prior_output =~ String[1]) and ($prior_output =~ /ConnectionClosedException|puppetlabs\.orchestrator\/unknown-error|Connection refused|Failed to open TCP connection|puppetlabs\.tasks\/connect-error/)
 
     if $memo =~ NotUndef and ($memo.ok or !$prior_is_transient) {
       $memo
