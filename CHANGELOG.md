@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/) and this project adheres to [Semantic Versioning](http://semver.org).
 
+## [v3.42.0](https://github.com/puppetlabs/puppetlabs-peadm/tree/v3.42.0) - 2026-12-10
+
+[Full Changelog](https://github.com/puppetlabs/puppetlabs-peadm/compare/v3.41.0...v3.42.0)
+
+### Added
+
+- Adding support for PE 2023.8.15, 2025.12.3, and 2026.0.3 [#777](https://github.com/puppetlabs/puppetlabs-peadm/pull/777) ([Jade2153](https://github.com/Jade2153))
+
+### Fixed
+
+- (PE-48619) Accept pre-release PE versions in version range checks [#769](https://github.com/puppetlabs/puppetlabs-peadm/pull/769) ([Jade2153](https://github.com/Jade2153))
+- (PE-47071) Back up and restore the app databases in custom and migration [#767](https://github.com/puppetlabs/puppetlabs-peadm/pull/767) ([CharithaDunuwille](https://github.com/CharithaDunuwille))
+- (PE-48630) Require console_password up front for a migration restore [#766](https://github.com/puppetlabs/puppetlabs-peadm/pull/766) ([amitkarsale](https://github.com/amitkarsale))
+- (PE-48629) Fix peadm::backup_ca on database-CA primaries [#765](https://github.com/puppetlabs/puppetlabs-peadm/pull/765) ([amitkarsale](https://github.com/amitkarsale))
+- (PE-45912) Carry Code Manager settings across peadm::migrate; delete migration backup copies (PE-48753) [#761](https://github.com/puppetlabs/puppetlabs-peadm/pull/761) ([mehul-jain1](https://github.com/mehul-jain1))
+- (PE-47659) Find the PE Infrastructure group by class, not name, in migrate [#739](https://github.com/puppetlabs/puppetlabs-peadm/pull/739) ([amitkarsale](https://github.com/amitkarsale))
+
+### Other
+
+- (PE-49133) Resolve jwt CVE-2026-45363 by removing Faraday 1.x pins [#770](https://github.com/puppetlabs/puppetlabs-peadm/pull/770) ([CharithaDunuwille](https://github.com/CharithaDunuwille))
+- (PE-49132) Skip puppet-strings 4.1.3 and require yard >= 0.9.44 [#768](https://github.com/puppetlabs/puppetlabs-peadm/pull/768) ([CharithaDunuwille](https://github.com/CharithaDunuwille))
+
 ## [v3.41.0](https://github.com/puppetlabs/puppetlabs-peadm/tree/v3.41.0) - 2026-11-23
 
 [Full Changelog](https://github.com/puppetlabs/puppetlabs-peadm/compare/v3.40.0...v3.41.0)

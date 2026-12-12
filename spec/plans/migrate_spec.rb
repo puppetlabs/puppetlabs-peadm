@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'shellwords'
 require 'tmpdir'
 
 # migrate.pp is a top-level orchestrator: it decides *which* of
@@ -147,6 +148,8 @@ describe 'peadm::migrate' do
     stub_get_peadm_config!
     allow_plan('peadm::util::check_installer_source')
     stub_code_manager_config!
+    allow_task('peadm::puppet_runonce').always_return({})
+    allow_task('peadm::wait_until_service_ready').always_return({})
     allow_plan('peadm::install').always_return({})
     allow_plan('peadm::restore').always_return({})
     allow_plan('peadm::add_database').always_return({})
@@ -170,6 +173,8 @@ describe 'peadm::migrate' do
     stub_get_peadm_config!
     allow_plan('peadm::util::check_installer_source')
     stub_code_manager_config!
+    allow_task('peadm::puppet_runonce').always_return({})
+    allow_task('peadm::wait_until_service_ready').always_return({})
     allow_plan('peadm::install').always_return({})
     allow_plan('peadm::restore').always_return({})
     allow_plan('peadm::add_database').always_return({})
@@ -178,12 +183,15 @@ describe 'peadm::migrate' do
   end
 
   # BoltSpec compares out::message stubs with ==, so use a matcher object
-  # that "equals" any message containing the given text. The license block's
-  # positive control checks it.
-  def message_containing(text)
+  # that "equals" any message containing all the given texts. The license
+  # block's positive control checks it. Give every text one expectation needs
+  # to a single matcher: BoltSpec tries the latest stub first, so a second
+  # expectation for the same message takes it over and the earlier one then
+  # fails as never called.
+  def message_containing(*texts)
     matcher = Object.new
-    matcher.define_singleton_method(:to_str) { "message-containing-#{text}" }
-    matcher.define_singleton_method(:==) { |message| message.to_s.include?(text) }
+    matcher.define_singleton_method(:to_str) { "message-containing-#{texts.join('+')}" }
+    matcher.define_singleton_method(:==) { |message| texts.all? { |text| message.to_s.include?(text) } }
     matcher
   end
 
@@ -552,6 +560,258 @@ describe 'peadm::migrate' do
 
         expect(run_plan('peadm::migrate', base_params)).to be_ok
       end
+
+      it 'does not run Puppet on the new primary, or wait for it' do
+        stub_full_flow_without_commands!
+        expect_task('peadm::puppet_runonce').not_be_called
+        expect_task('peadm::wait_until_service_ready').not_be_called
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+    end
+
+    # Purged nodes stay in the new primary's file-sync client list, CA
+    # inventory and client-tools node list until it runs Puppet again, and the
+    # first `puppet-code deploy --wait` waits on them (PE-48756). So the plan
+    # runs Puppet on the new primary once, straight after the last purge, then
+    # waits for its pe-puppetserver before it adds any database or replica host.
+    context 'when there are nodes to purge' do
+      let(:old_pe_conf_params) { super().merge('legacy_compilers' => ['legacy1', 'legacy2']) }
+      let(:purged_nodes) { [old_primary_host, 'legacy1', 'legacy2'] }
+      # puppet_runonce prints this line (with a dot for each second it waits for
+      # a run in progress) before Puppet's own output.
+      let(:preamble) { "Check for and wait up to 5 minutes for in-progress run to complete..\n" }
+      let(:warning_start) { 'WARN  The Puppet run on the new primary new_primary, after purging the old nodes, failed (' }
+      let(:warning_middle) { '). Until a Puppet run there succeeds' }
+
+      def purge_command(node)
+        "/opt/puppetlabs/bin/puppet node purge #{Shellwords.escape(node)}"
+      end
+
+      # puppet_runonce's result as Bolt builds it from the task's stdout: a
+      # failed task's output is in the result's value, and Bolt's own message
+      # only gives the exit code.
+      def runonce_result(targets, output, exit_code)
+        Bolt::ResultSet.new(targets.map do |target|
+          Bolt::Result.for_task(target, preamble + output, '', exit_code, 'peadm::puppet_runonce', [])
+        end)
+      end
+
+      def stub_failed_run!(output)
+        expect_task('peadm::puppet_runonce').with_targets([new_primary_host]).be_called_times(1).return do |targets:, **_kwargs|
+          runonce_result(targets, output, 1)
+        end
+      end
+
+      # Texts that must not be in the warning. Call it after the example's own
+      # expect_out_message: BoltSpec tries the latest stub first, so these see
+      # the warning before that expectation does.
+      def refuse_in_warning(*texts)
+        texts.each { |text| expect_out_message.with_params(message_containing('WARN  The Puppet run', text)).not_be_called }
+      end
+
+      def stub_purges!
+        stub_full_flow_without_commands!
+        purged_nodes.each { |node| allow_command(purge_command(node)) }
+      end
+
+      it 'runs Puppet on the new primary once after the last purge, then waits for its pe-puppetserver, before any database or replica is added' do
+        stub_full_flow_without_commands!
+        events = []
+        purged_nodes.each do |node|
+          expect_command(purge_command(node)).return do |targets:, **_kwargs|
+            events << "purge #{node}"
+            Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target) })
+          end
+        end
+        # with_params would also have to list the tasks' defaulted parameters, so
+        # check the ones that matter in the return blocks.
+        expect_task('peadm::puppet_runonce').with_targets([new_primary_host]).be_called_times(1).return do |targets:, params:, **_kwargs|
+          events << "puppet_runonce catch_errors=#{params['_catch_errors']} noop=#{params['noop'].inspect}"
+          runonce_result(targets, "Notice: Applied catalog in 12.34 seconds\n", 0)
+        end
+        expect_task('peadm::wait_until_service_ready').with_targets([new_primary_host]).be_called_times(1).return do |targets:, params:, **_kwargs|
+          events << "wait_until_service_ready #{params['service']}:#{params['port']}"
+          Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: {}) })
+        end
+        expect_plan('peadm::add_database').be_called_times(1).return do |**_kwargs|
+          events << 'add_database'
+          Bolt::PlanResult.new({}, 'success')
+        end
+        expect_plan('peadm::add_replica').be_called_times(1).return do |**_kwargs|
+          events << 'add_replica'
+          Bolt::PlanResult.new({}, 'success')
+        end
+        # A run that succeeded prints no warning.
+        expect_out_message.with_params(message_containing('after purging the old nodes, failed')).not_be_called
+
+        params = base_params.merge('primary_postgresql_host' => 'new_pg_primary', 'replica_host' => 'new_replica')
+        expect(run_plan('peadm::migrate', params)).to be_ok
+        expect(events).to eq(purged_nodes.map { |node| "purge #{node}" } +
+                             ['puppet_runonce catch_errors=true noop=nil', 'wait_until_service_ready all:8140', 'add_database', 'add_replica'])
+      end
+
+      context 'when a node name has shell metacharacters' do
+        let(:old_pe_conf_params) { super().merge('legacy_compilers' => ['legacy1; touch /tmp/pwned']) }
+
+        it 'quotes it in the purge command' do
+          stub_full_flow_without_commands!
+          expect_command("/opt/puppetlabs/bin/puppet node purge #{old_primary_host}")
+          expect_command('/opt/puppetlabs/bin/puppet node purge legacy1\;\ touch\ /tmp/pwned')
+
+          expect(run_plan('peadm::migrate', base_params)).to be_ok
+        end
+      end
+
+      # The steps after the run ran in this same state, with no Puppet run after
+      # the purge, before PE-48756, and stopping here would skip them. So a failed
+      # run is a warning that says what to do, and the plan still waits for the
+      # services and carries on.
+      it 'carries on with a warning that says what to do when the Puppet run fails' do
+        stub_purges!
+        stub_failed_run!("Error: Failed to apply catalog: boom\n")
+        expect_out_message.with_params(message_containing(
+                                         "#{warning_start}Error: Failed to apply catalog: boom#{warning_middle}",
+                                         "and a 'puppet-code deploy --wait' may wait on one.",
+                                         "Next: fix the cause shown, then run 'puppet agent -t' on new_primary.",
+                                       ))
+        expect_task('peadm::wait_until_service_ready').with_targets([new_primary_host]).be_called_times(1)
+        expect_plan('peadm::add_replica').be_called_times(1)
+
+        expect(run_plan('peadm::migrate', base_params.merge('replica_host' => 'new_replica'))).to be_ok
+      end
+
+      # The run can leave pe-puppetserver restarting. If it doesn't come back,
+      # the new primary isn't working, so the plan fails there instead of adding
+      # hosts to it.
+      it 'fails, and adds no host, when pe-puppetserver on the new primary is not ready after the run' do
+        stub_purges!
+        wait = expect_task('peadm::wait_until_service_ready').with_targets([new_primary_host])
+        wait.error_with('kind' => 'puppetlabs.tasks/task-error', 'msg' => 'Timed out waiting for service')
+        expect_plan('peadm::add_replica').not_be_called
+
+        result = run_plan('peadm::migrate', base_params.merge('replica_host' => 'new_replica'))
+
+        expect(result).not_to be_ok
+        expect(result.value.msg).to include("run_task 'peadm::wait_until_service_ready' failed")
+      end
+
+      # A real failed run is long. Puppet prints the error in the middle; after
+      # it come the resources it skipped because of it (here more than 2000
+      # characters of them) and the run time. The warning has to carry the
+      # error, wherever it is in the output. The task runs Puppet without
+      # colour, so the colour codes here only check the safeguard.
+      it 'shows the Error lines of a long failed run, wherever they are, not the lines after them' do
+        stub_purges!
+        skipped = (1..30).map { |n| "Warning: /Stage[main]/Profile::Foo/Service[qux#{n}]: Skipping because of failed dependencies" }
+        expect(skipped.join("\n").length).to be > 2000
+        stub_failed_run!(([
+          "Info: Using environment 'production'",
+          'Notice: padding ' * 80,
+          "\e[0;31mError: /Stage[main]/Profile::Foo/Exec[bar]: Failed to call refresh: 'bar --baz' returned 1 instead of one of [0]\e[0m",
+        ] + skipped + ['Notice: Applied catalog in 41.07 seconds']).join("\n"))
+        expect_out_message.with_params(message_containing(
+                                         "#{warning_start}Error: /Stage[main]/Profile::Foo/Exec[bar]: Failed to call refresh: " \
+                                         "'bar --baz' returned 1 instead of one of [0]#{warning_middle}",
+                                       ))
+        refuse_in_warning("\e", 'Skipping because of failed dependencies', 'Applied catalog', 'Using environment', 'Check for and wait')
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      it 'shows the end of the output, capped, when a failed run printed no Error line' do
+        stub_purges!
+        stub_failed_run!((['Info: header at the start'] + (1..40).map { |n| "Notice: padding line #{n}" } +
+                          ["\e[0;33mWarning: the last thing that happened\e[0m"]).join("\n"))
+        expect_out_message.with_params(message_containing("#{warning_start}...", "Warning: the last thing that happened#{warning_middle}"))
+        refuse_in_warning("\e", 'header at the start', 'Check for and wait')
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      # What the warning shows is one line: the Error lines (all of them, up to
+      # 500 characters), else the end of the output (up to 500 characters).
+      it 'shows every Error line of a failed run, on one line' do
+        stub_purges!
+        stub_failed_run!("Error: first problem\nNotice: between\nError: second problem\nNotice: Applied catalog in 1 seconds")
+        expect_out_message.with_params(message_containing("#{warning_start}Error: first problem Error: second problem#{warning_middle}"))
+        refuse_in_warning("\n")
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      it 'caps the Error lines it shows at 500 characters, and says it did' do
+        stub_purges!
+        stub_failed_run!("Error: #{'x' * 700}\nNotice: Applied catalog in 1 seconds")
+        expect_out_message.with_params(message_containing("#{warning_start}Error: #{'x' * 493}...#{warning_middle}"))
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      # A disabled agent prints only this notice and exits 1, with no Error line
+      # (Puppet 8, lib/puppet/agent.rb).
+      it "shows the whole of a short failed run that printed no Error line, on one line, without the task's own first line" do
+        stub_purges!
+        stub_failed_run!("Notice: Skipping run of Puppet configuration client; administratively disabled (Reason: 'upgrade');\n" \
+                         "Use 'puppet agent --enable' to re-enable.\n")
+        expect_out_message.with_params(message_containing("#{warning_start}Notice: Skipping run of Puppet configuration client; " \
+                                                          "administratively disabled (Reason: 'upgrade'); Use 'puppet agent --enable' to re-enable." \
+                                                          "#{warning_middle}"))
+        refuse_in_warning("\n", 'Check for and wait')
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      # Only lines that start with "Error:" are Puppet's errors. A command's
+      # output that contains "Error:" comes in a Notice.
+      it 'does not take a Notice that quotes "Error:" for an Error line' do
+        stub_purges!
+        stub_failed_run!("Notice: /Stage[main]/Foo/Exec[x]/returns: Error: from the command\nNotice: Applied catalog in 2 seconds\n")
+        expect_out_message.with_params(message_containing("#{warning_start}Notice: /Stage[main]/Foo/Exec[x]/returns: Error: from the command " \
+                                                          "Notice: Applied catalog in 2 seconds#{warning_middle}"))
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      # The real end of the output, even when it is far longer (more than 1 MiB
+      # here) than what is shown.
+      it 'shows the last 500 characters of a long failed run that printed no Error line' do
+        stub_purges!
+        stub_failed_run!("Notice: #{'b' * 1_100_000} END")
+        expect_out_message.with_params(message_containing("#{warning_start}...#{'b' * 496} END#{warning_middle}"))
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      it 'warns with the error message when the failed run printed only blank output' do
+        stub_purges!
+        stub_failed_run!("  \n")
+        expect_out_message.with_params(message_containing("#{warning_start}The task failed with exit code 1#{warning_middle}"))
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      # With nothing on stdout (for example when the task could not start),
+      # Bolt's message holds the task's stderr after a line break.
+      it "shows Bolt's error message on one line, capped, when the failed run has no output" do
+        stub_purges!
+        message = "The task failed with exit code 126 and no stdout, but stderr contained:\nsudo: #{'y' * 700}"
+        expect_task('peadm::puppet_runonce').with_targets([new_primary_host]).error_with('kind' => 'puppetlabs.tasks/task-error', 'msg' => message)
+        expect_out_message.with_params(message_containing("#{warning_start}#{message.tr("\n", ' ')[0, 500]}...#{warning_middle}"))
+        refuse_in_warning("\n")
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
+
+      it "shows Bolt's error message without the line break it ends with" do
+        stub_purges!
+        message = "The task failed with exit code 126 and no stdout, but stderr contained:\nbash: /tmp/x/puppet_runonce.sh: Permission denied\n"
+        expect_task('peadm::puppet_runonce').with_targets([new_primary_host]).error_with('kind' => 'puppetlabs.tasks/task-error', 'msg' => message)
+        expect_out_message.with_params(message_containing("#{warning_start}The task failed with exit code 126 and no stdout, but stderr contained: " \
+                                                          "bash: /tmp/x/puppet_runonce.sh: Permission denied#{warning_middle}"))
+
+        expect(run_plan('peadm::migrate', base_params)).to be_ok
+      end
     end
   end
 
@@ -699,6 +959,12 @@ describe 'peadm::migrate' do
       # the comparison BoltSpec makes between a message and a stub's params.
       expect(leaking == matcher).to be(true)
       expect(harmless == matcher).to be(false)
+      # With several texts, a message matches only when it contains all of them.
+      both = message_containing('A', 'B')
+      with_both = 'x A y B'
+      with_one = 'x A y'
+      expect(with_both == both).to be(true)
+      expect(with_one == both).to be(false)
     end
 
     it 'copies the license from the old primary when none is given' do
