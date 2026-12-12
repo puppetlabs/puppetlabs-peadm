@@ -5,7 +5,9 @@
 #
 # peadm::read_file succeeds even when the file is missing, unreadable or not a
 # regular file: it returns `content => undef` and an `error`. Callers that use
-# the content directly then fail with an unclear type error (PE-48666).
+# the content directly then fail with an unclear type or parse error
+# (PE-48666). If the file exists but can't be read or decoded, the task itself
+# fails, so run_task stops the plan before this function is reached.
 #
 # @param result
 #   The peadm::read_file result for one target.
