@@ -72,7 +72,9 @@ describe 'peadm::restore' do
     # before this point in the plan is ever reached, so the ldap-secret
     # message never fires there. Without this exclusion, expect_out_message
     # would register an unmet expectation and mask the assertions those tests
-    # actually care about. Tests tagged `stops_at_certs_restore: true` fail the
+    # actually care about. Most of the PE-48713 examples also use it: they stop at
+    # the migration target check, or at the plan's first classification task,
+    # both before that message. Tests tagged `stops_at_certs_restore: true` fail the
     # plan at the certs restore, which also comes before that message, and
     # tests tagged `fails_on_params: true` stop even earlier.
     unless example.metadata[:cluster_error] || example.metadata[:stops_at_certs_restore] || example.metadata[:fails_on_params]
@@ -532,6 +534,303 @@ describe 'peadm::restore' do
       expect(result).not_to be_ok
       expect(result.value.kind).to eq('bolt/plan-failure')
       expect(result.value.msg).to eq('Failed to obtain RBAC token after 5 attempts: rbac-service unavailable')
+    end
+
+    # A migration restore puts the backup on a NEW primary. The cluster
+    # configuration names the hosts every later step runs on, so it must name
+    # the target as the primary: one loaded from the backup (when
+    # peadm::get_peadm_config fails on the target or returns no cluster
+    # parameters) normally names the OLD primary, and a stale one read from
+    # the target can name another host (PE-48713).
+    context 'when the cluster configuration names a host as the primary' do
+      let(:old_primary_config) { File.expand_path(File.join(fixtures, 'peadm_config_old_primary.json')) }
+
+      # Answers every run_command with success and returns the names of the
+      # hosts the commands ran on. Tasks are not recorded: an unexpected task
+      # fails the example on its own, except the few the top-level before(:each)
+      # allows on any target, which the plan runs only near its end.
+      def record_command_hosts
+        hosts = []
+        allow_any_command.return do |targets:, **|
+          hosts.concat(targets.map(&:name))
+          Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'stdout' => '' }) })
+        end
+        hosts
+      end
+
+      def stub_backup_config(path)
+        expect_out_message.with_params('Failed to get cluster configuration, loading from backup...')
+        expect_out_message.with_params('Cluster configuration loaded from backup')
+        expect_download('/input/file/peadm/peadm_config.json').return do |targets, _source, _destination, _params|
+          Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'path' => path }) })
+        end
+      end
+
+      context 'loaded from the backup because get_peadm_config failed or returned no cluster parameters' do
+        let(:cluster) { JSON.parse(File.read(old_primary_config)) }
+
+        before(:each) { stub_backup_config(old_primary_config) }
+
+        it 'fails with a clear message before running anything on the old primary', cluster_error: true do
+          expect_task('peadm::get_peadm_config').always_return({})
+          hosts = record_command_hosts
+
+          result = run_plan('peadm::restore', migration_params)
+
+          expect(result).not_to be_ok
+          expect(result.value.kind).to eq('peadm/migration-target-mismatch')
+          expect(result.value.msg).to eq(
+            'restore_type=migration: the cluster configuration loaded from the backup, because peadm::get_peadm_config did not return one ' \
+            'from primary (it returned no cluster parameters), names old-primary as the primary, not the target primary. ' \
+            'The restore stopped before it ran anything on another host. ' \
+            'The backup /input/file.tar.gz and its unpacked copy /input/file on primary hold PE secrets; ' \
+            'delete them if you do not run the restore again. ' \
+            'Make sure the target is a working primary (installed with peadm::install, or converted with peadm::convert) ' \
+            'whose peadm::get_peadm_config names it as the primary. ' \
+            'The inventory target must have primary as its name, or as its certname var with primary also set as its alias, ' \
+            'spelled exactly so (Bolt names are case-sensitive), so that Bolt reaches it by that name. ' \
+            'With peadm::migrate, pass that target as new_primary_host.',
+          )
+          expect(result.value.details).to include('config_primary' => 'old-primary', 'target' => 'primary', 'certname' => 'primary', 'config_source' => 'backup')
+          expect(hosts.uniq).to eq(['primary'])
+        end
+
+        it 'says why get_peadm_config failed when the task failed', cluster_error: true do
+          expect_task('peadm::get_peadm_config').error_with('kind' => 'puppetlabs.tasks/task-error', 'msg' => 'Connection refused - connect(2) for "primary" port 4433')
+          hosts = record_command_hosts
+
+          result = run_plan('peadm::restore', migration_params)
+
+          expect(result).not_to be_ok
+          expect(result.value.kind).to eq('peadm/migration-target-mismatch')
+          expect(result.value.msg).to include('did not return one from primary (Connection refused - connect(2) for "primary" port 4433), names old-primary')
+          expect(hosts.uniq).to eq(['primary'])
+        end
+
+        it 'says why get_peadm_config failed when the task reported an error', cluster_error: true do
+          expect_task('peadm::get_peadm_config').always_return({ 'error' => 'This is not a peadm-compatible cluster. Use peadm::convert first.' })
+          hosts = record_command_hosts
+
+          result = run_plan('peadm::restore', migration_params)
+
+          expect(result).not_to be_ok
+          expect(result.value.kind).to eq('peadm/migration-target-mismatch')
+          expect(result.value.msg).to include('did not return one from primary (This is not a peadm-compatible cluster. Use peadm::convert first.), names old-primary')
+          expect(hosts.uniq).to eq(['primary'])
+        end
+
+        it 'says what get_peadm_config printed when it was not JSON', cluster_error: true do
+          expect_task('peadm::get_peadm_config').always_return({ '_output' => "warning: something\nnot json" })
+          hosts = record_command_hosts
+
+          result = run_plan('peadm::restore', migration_params)
+
+          expect(result).not_to be_ok
+          expect(result.value.kind).to eq('peadm/migration-target-mismatch')
+          expect(result.value.msg).to include('did not return one from primary (warning: something not json), names old-primary')
+          expect(hosts.uniq).to eq(['primary'])
+        end
+
+        # A failed task carries both; its error message says more.
+        it 'prefers the task error over its output', cluster_error: true do
+          expect_task('peadm::get_peadm_config').always_return({ '_error' => { 'msg' => 'the real reason' }, '_output' => 'noise' })
+          record_command_hosts
+
+          result = run_plan('peadm::restore', migration_params)
+
+          expect(result.value.kind).to eq('peadm/migration-target-mismatch')
+          expect(result.value.msg).to include('did not return one from primary (the real reason), names old-primary')
+        end
+
+        # The fallback is meant for recovery, where the target is the primary
+        # the backup was taken from, so recovery is not checked.
+        it 'does not check a recovery restore' do
+          expect_task('peadm::get_peadm_config').always_return({})
+          hosts = record_command_hosts
+
+          expect(run_plan('peadm::restore', recovery_params)).to be_ok
+          expect(hosts).to include('old-primary')
+        end
+
+        it 'does not check a recovery-db restore' do
+          expect_task('peadm::get_peadm_config').always_return({})
+          hosts = record_command_hosts
+
+          expect(run_plan('peadm::restore', recovery_db_params)).to be_ok
+          expect(hosts).to include('old-primary')
+        end
+
+        it 'does not check a custom restore', cluster_error: true do
+          expect_task('peadm::get_peadm_config').always_return({})
+          hosts = record_command_hosts
+          # The classifier-only custom restore goes on to restore the
+          # classification (on the primary the backup names); stop it there.
+          expect_task('peadm::restore_classification').error_with('kind' => 'test/stop-here', 'msg' => 'stop here')
+
+          result = run_plan('peadm::restore', classifier_only_params)
+
+          expect(result.value.kind).to eq('bolt/run-failure')
+          expect(result.value.msg).to include('peadm::restore_classification')
+          expect(hosts).to include('old-primary')
+        end
+      end
+
+      # A primary rebuilt under the same certname: the backup's configuration
+      # names the target, so the migration restore goes on with it.
+      context 'loaded from the backup, naming the target' do
+        let(:cluster) { JSON.parse(File.read(File.join(fixtures, 'peadm_config.json'))) }
+
+        before(:each) { stub_backup_config(File.expand_path(File.join(fixtures, 'peadm_config.json'))) }
+
+        it 'carries on past the check', cluster_error: true do
+          expect_task('peadm::get_peadm_config').always_return({})
+          record_command_hosts
+          # The first task after the check (migration restores the
+          # classification); stop the plan there.
+          expect_task('peadm::backup_classification').error_with('kind' => 'test/stop-here', 'msg' => 'stop here')
+
+          result = run_plan('peadm::restore', migration_params)
+
+          expect(result.value.kind).to eq('bolt/run-failure')
+          expect(result.value.msg).to include('peadm::backup_classification')
+        end
+      end
+
+      context 'read from the target (a stale configuration)' do
+        let(:cluster) { { 'params' => { 'primary_host' => 'old-primary', 'primary_postgresql_host' => 'postgres' } } }
+
+        it 'fails before running anything on the old primary', valid_cluster: true, cluster_error: true do
+          hosts = record_command_hosts
+
+          result = run_plan('peadm::restore', migration_params)
+
+          expect(result).not_to be_ok
+          expect(result.value.kind).to eq('peadm/migration-target-mismatch')
+          expect(result.value.msg).to include('the cluster configuration read from primary names old-primary as the primary, not the target primary.')
+          expect(result.value.msg).to include("If old-primary is the target's PE certname, correct the target's certname var in the inventory instead.")
+          expect(result.value.details).to include('config_source' => 'target')
+          expect(hosts.uniq).to eq(['primary'])
+        end
+      end
+
+      context 'without a primary_host' do
+        let(:cluster) { { 'params' => { 'primary_postgresql_host' => 'postgres' } } }
+
+        it 'fails before running anything else', valid_cluster: true, cluster_error: true do
+          hosts = record_command_hosts
+
+          result = run_plan('peadm::restore', migration_params)
+
+          expect(result).not_to be_ok
+          expect(result.value.kind).to eq('peadm/migration-target-mismatch')
+          expect(result.value.msg).to include('names no host as the primary, not the target primary.')
+          expect(hosts.uniq).to eq(['primary'])
+        end
+      end
+
+      # Bolt resolves the name to the target, but the configuration records
+      # certnames, and the target's certname is primary.example.com: this
+      # configuration names a different host as the primary.
+      context 'by the Bolt name of a target whose certname differs' do
+        let(:cluster) { { 'params' => { 'primary_host' => 'primary', 'primary_postgresql_host' => 'postgres' } } }
+        let(:inventory_data) do
+          { 'targets' => [{ 'name' => 'primary', 'vars' => { 'certname' => 'primary.example.com' } }] }
+        end
+
+        it 'fails because the name is not the certname', valid_cluster: true, cluster_error: true do
+          hosts = record_command_hosts
+
+          result = run_plan('peadm::restore', migration_params)
+
+          expect(result).not_to be_ok
+          expect(result.value.kind).to eq('peadm/migration-target-mismatch')
+          expect(result.value.msg).to include('names primary as the primary, not the target primary.example.com.')
+          expect(result.value.details).to include('config_primary' => 'primary', 'target' => 'primary', 'certname' => 'primary.example.com')
+          expect(hosts.uniq).to eq(['primary'])
+        end
+      end
+
+      # Bolt looks names up case-sensitively: the configuration's lowercase
+      # certname is not the inventory's mixed-case target.
+      context 'by a certname that differs from the inventory name only in case' do
+        let(:cluster) { { 'params' => { 'primary_host' => 'primary.example.com', 'primary_postgresql_host' => 'postgres' } } }
+        let(:inventory_data) { { 'targets' => [{ 'name' => 'Primary.example.com' }] } }
+
+        it 'fails because Bolt does not reach that name as the target', valid_cluster: true, cluster_error: true do
+          hosts = record_command_hosts
+
+          result = run_plan('peadm::restore', migration_params.merge('targets' => 'Primary.example.com'))
+
+          expect(result).not_to be_ok
+          expect(result.value.kind).to eq('peadm/migration-target-mismatch')
+          expect(result.value.msg).to include('but Bolt does not reach primary.example.com as the target Primary.example.com. The restore stopped')
+          # The advice names the spelling the configuration uses.
+          expect(result.value.msg).to include('must have primary.example.com as its name')
+          expect(hosts.uniq).to eq(['Primary.example.com'])
+        end
+      end
+
+      # The later steps reach the primary by the name in the configuration, so
+      # that name must be the target's certname (its name, or its certname var)
+      # and Bolt must resolve it to the target.
+      context 'by an FQDN the target is not given by' do
+        let(:cluster) { { 'params' => { 'primary_host' => 'primary.example.com', 'primary_postgresql_host' => 'postgres' } } }
+
+        it 'fails and says to give the target by its certname', valid_cluster: true, cluster_error: true do
+          hosts = record_command_hosts
+
+          result = run_plan('peadm::restore', migration_params)
+
+          expect(result).not_to be_ok
+          expect(result.value.kind).to eq('peadm/migration-target-mismatch')
+          expect(result.value.msg).to include('names primary.example.com as the primary, not the target primary.', 'as its name, or as its certname var')
+          expect(hosts.uniq).to eq(['primary'])
+        end
+
+        # The certname matches, but the later steps would reach
+        # primary.example.com as a separate target, not the inventory's primary.
+        context 'that is only the certname var of the target' do
+          let(:inventory_data) do
+            { 'targets' => [{ 'name' => 'primary', 'vars' => { 'certname' => 'primary.example.com' } }] }
+          end
+
+          it 'fails and says Bolt does not reach that name as the target', valid_cluster: true, cluster_error: true do
+            hosts = record_command_hosts
+
+            result = run_plan('peadm::restore', migration_params)
+
+            expect(result).not_to be_ok
+            expect(result.value.kind).to eq('peadm/migration-target-mismatch')
+            expect(result.value.msg).to include(
+              "names primary.example.com as the primary, which matches the target's certname primary.example.com, but Bolt does not reach " \
+              'primary.example.com as the target primary. The restore stopped',
+            )
+            # Only the inventory advice applies: the configuration does name the target.
+            expect(result.value.msg).not_to include('working primary')
+            expect(result.value.msg).to include('must have primary.example.com as its name, or as its certname var with primary.example.com also set as its alias')
+            expect(hosts.uniq).to eq(['primary'])
+          end
+        end
+
+        context 'that is the certname var and an alias of the target' do
+          let(:inventory_data) do
+            { 'targets' => [{ 'name' => 'primary', 'alias' => ['primary.example.com'], 'vars' => { 'certname' => 'primary.example.com' } }] }
+          end
+
+          it 'carries on past the check, on the inventory target', valid_cluster: true, cluster_error: true do
+            hosts = record_command_hosts
+            # The first task after the check; stop the plan there.
+            expect_task('peadm::backup_classification').error_with('kind' => 'test/stop-here', 'msg' => 'stop here')
+
+            result = run_plan('peadm::restore', migration_params)
+
+            expect(result.value.kind).to eq('bolt/run-failure')
+            expect(result.value.msg).to include('peadm::backup_classification')
+            # The alias resolves to the inventory target, not to a new target named primary.example.com.
+            expect(hosts.uniq).to eq(['primary'])
+          end
+        end
+      end
     end
 
     # A migration restore needs console_password for the peadm::rbac_token

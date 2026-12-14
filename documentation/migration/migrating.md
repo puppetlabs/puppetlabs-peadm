@@ -14,7 +14,7 @@ When you run the `migrate` plan you will specify the hostname (FQDN) of the old 
 The plan accepts the following parameters: 
 
 * _\<old_primary_host\>_ - The FQDN and certname of the PE primary server you are migrating from 
-* _\<new_primary_host\>_ - The FQDN and certname of the new PE primary server you are migrating to 
+* _\<new_primary_host\>_ - The FQDN and certname of the new PE primary server you are migrating to. Bolt must reach it by its certname: give the inventory target that certname as its name, or set its `certname` var and also add the certname as its `alias`, spelled exactly as the certname (Bolt names are case-sensitive). The plan checks this before it connects to any host and fails with `peadm/migration-target-mismatch` otherwise, because the restore step reaches the new primary by its certname (see [Backup and restore](../backup_restore.md)). 
 * _\<replica_host\>_ - [Optional] The FQDN and certname of the new PE Primary replica server 
 * _\<primary_postgresql_host\>_ - [Optional] The FQDN and certname of the new PE PostgreSQL server 
 * _\<replica_postgresql_host\>_ - [Optional] The FQDN and certname of the new replica PE PostgreSQL server 
