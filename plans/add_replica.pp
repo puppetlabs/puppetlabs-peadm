@@ -328,5 +328,15 @@ plan peadm::add_replica(
         $replica_target,
   ]))
 
+  # Copy the Code Manager deploy key, which peadm::install writes to a replica
+  # too, and the other key and token files that Code Manager settings name
+  # (PE-48752). Last: the files go to pe-puppet, which the replica has only once
+  # it is provisioned, and a failed copy is only a warning (see
+  # peadm::util::copy_code_manager_files).
+  run_plan('peadm::util::copy_code_manager_files',
+    source_host => $primary_target,
+    target_host => $replica_target,
+  )
+
   return("Added replica ${replica_target}")
 }

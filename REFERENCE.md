@@ -62,6 +62,7 @@ before they get overwritten by a classification reassertion
 
 ### Data types
 
+* [`Peadm::Code_manager_file_path`](#Peadm--Code_manager_file_path): The path of a Code Manager private key or OAuth token file that peadm copies as root
 * [`Peadm::Code_manager_setting`](#Peadm--Code_manager_setting): Code Manager settings that peadm::get_code_manager_config may carry from a catalog, by Hiera key
 * [`Peadm::ConvertSteps`](#Peadm--ConvertSteps): type for the different steps where the peadm::convert plan can be started
 * [`Peadm::Download_mode`](#Peadm--Download_mode): download the installer to the bolt node and upload to targets, or let the targets download it directly
@@ -88,7 +89,7 @@ before they get overwritten by a classification reassertion
 * [`download`](#download): Download a file using curl
 * [`enable_replica`](#enable_replica): Execute the enable replica puppet command
 * [`filesize`](#filesize): Return the size of a file in bytes
-* [`get_code_manager_config`](#get_code_manager_config): Run on a PE primary to read its Code Manager settings from the PE Master node group and, with catalog, from its last cached catalog.
+* [`get_code_manager_config`](#get_code_manager_config): Run on a PE primary to read its Code Manager settings, or, with files_only, the key and token files they name.
 * [`get_group_rules`](#get_group_rules): Run on a PE primary node to return the rules currently applied to the PE Infrastructure Agent group
 * [`get_peadm_config`](#get_peadm_config): Run on a PE primary node to return the currently configured PEAdm parameters
 * [`get_psql_version`](#get_psql_version): Run on a PE PSQL node to return the major version of the PSQL server currently installed
@@ -161,6 +162,7 @@ database) or 'filesystem'.
 install or upgrade will fetch it, so a bad URL or missing network access
 fails the plan before anything has been changed.
 * `peadm::util::code_sync_status`
+* `peadm::util::copy_code_manager_files`: Copies the Code Manager private key and OAuth token files from the primary to a new replica.
 * `peadm::util::copy_file`
 * `peadm::util::db_disable_pglogical`
 * `peadm::util::db_purge`
@@ -1320,6 +1322,20 @@ the target to fetch the PE Infrastructure Agent group's rules from
 
 ## Data types
 
+### <a name="Peadm--Code_manager_file_path"></a>`Peadm::Code_manager_file_path`
+
+A file under /, with no '..' segment, whose path does not end in '/'. The
+file may live anywhere, so the path is not confined to a directory:
+peadm::migrate downloads it as root from the old primary and uploads,
+chmods and chowns it as root at the same path on the new primary, and
+peadm::util::copy_code_manager_files does the same from the primary to a
+new replica, replacing what is there. No control character, Unicode format
+character or line or paragraph separator either, which would change how the
+messages that name it look. This is the check that
+peadm::get_code_manager_config's safe_path? makes too.
+
+Alias of `Pattern[/\A(?!.*\/\.\.(?:\/|\z))\/[^[:cntrl:]\p{Cf}\p{Zl}\p{Zp}]*[^\/[:cntrl:]\p{Cf}\p{Zl}\p{Zp}]\z/]`
+
 ### <a name="Peadm--Code_manager_setting"></a>`Peadm::Code_manager_setting`
 
 peadm::migrate passes the settings that the task carries from the old
@@ -1631,7 +1647,7 @@ Path to the file to return the size of
 
 ### <a name="get_code_manager_config"></a>`get_code_manager_config`
 
-Run on a PE primary to read its Code Manager settings from the PE Master node group and, with catalog, from its last cached catalog.
+Run on a PE primary to read its Code Manager settings, or, with files_only, the key and token files they name.
 
 **Supports noop?** false
 
@@ -1641,7 +1657,13 @@ Run on a PE primary to read its Code Manager settings from the PE Master node gr
 
 Data type: `Optional[Boolean]`
 
-Also read the values that the two Code Manager classes had in the catalog this primary's agent last cached, wherever they were set; name those that hold a secret (for sources and git_repositories, only the entries that hold one, unless all do); check the private key and OAuth token files they name, and the PE Master group's r10k_private_key; list the SSH host keys file's hosts; and note an old catalog or one from another environment, a file to copy that any user can read or write, or Code Manager settings in a Puppet Server conf.d file other than PE's own. Without a cached catalog it can use (missing, not a catalog, not this primary's, or with no puppet_enterprise::profile::master class), notes why and returns the PE Master group's settings only. Fails if the catalog cannot be read or is older than the PE Master group's settings, or if a file is not one to copy. peadm::migrate sets it.
+Also read the values that the two Code Manager classes had in the catalog this primary's agent last cached, wherever they were set; name those that hold a secret (for sources and git_repositories, only the entries that hold one, unless all do); check the private key and OAuth token files they name, and the PE Master group's r10k_private_key; list the SSH host keys file's hosts; and note an old catalog or one from another environment, a file to copy that any user can read or write, or Code Manager settings in a Puppet Server conf.d file other than PE's own. Without a cached catalog it can use (missing, not a catalog, not this primary's, or with no puppet_enterprise::profile::master class), notes why and returns the PE Master group's settings only. Fails if the catalog cannot be read or is older than the PE Master group's settings, or if a file is not one to copy. peadm::migrate sets it. Not with files_only.
+
+##### `files_only`
+
+Data type: `Optional[Boolean]`
+
+Instead of the settings, return the private key and OAuth token files to copy to a new replica: the PE Master group's r10k_private_key, and those that the settings in this primary's last cached catalog name. Each is checked as with catalog, and one that is not to be copied is listed, with why, in not_copied. None of the catalog's checks fails the task: without a catalog it can use, with one that cannot be read, or after an unexpected error reading it, it notes why and returns the PE Master group's r10k_private_key only, and it notes a catalog that is old, from another environment, or older than the PE Master group's settings. Not with catalog. peadm::util::copy_code_manager_files, which peadm::add_replica runs, sets it.
 
 ### <a name="get_group_rules"></a>`get_group_rules`
 

@@ -10,7 +10,9 @@ require 'timeout'
 require 'zlib'
 
 # Reads the Code Manager settings of the PE Master node group, for
-# peadm::migrate to carry across to the new primary (PE-45912). Prints:
+# peadm::migrate to carry across to the new primary (PE-45912); or, with
+# files_only (see below), the files they name, for peadm::add_replica to copy
+# to a new replica (PE-48752). Prints, without files_only:
 #
 #   {"_sensitive": {"settings": {...}}, "not_carried": [...], "warnings": [...]}
 #
@@ -29,19 +31,23 @@ require 'zlib'
 # decided that the operator may want to know: about which node group it read,
 # that it read a group that is not named PE Master, which of several groups it
 # used and which it did not, and that several groups could be the PE
-# Infrastructure group; and, with catalog, that there is no cached catalog it
-# can use (see usable_catalog), that the group's configuration data for a
-# Code Manager class had no effect because the catalog has Code Manager off
-# (see check_current), that the catalog may be out of date (see
-# check_catalog_age and check_catalog_environment), that a file to copy can
-# be read or written by any user (see check_file), that Puppet Server's
-# conf.d has Code Manager settings outside PE's own files (see check_confd),
-# and that a file it checks could not be read, or a check that only warns
-# could not run (see advisory). Node group names and ids, file paths, class
-# names, environment names, durations, byte counts, error classes, system
-# error messages, this task's own source lines and this node's certname
-# only, never setting values. The same lines go to stderr, which Bolt shows
-# only with --stream, so peadm::migrate prints them.
+# Infrastructure group; and, with catalog or files_only, that there is no
+# cached catalog it can use (see usable_catalog), that the catalog may be out
+# of date (see check_catalog_age and check_catalog_environment), that a file
+# to copy can be read or written by any user (see check_file), and that a
+# check that only warns could not run (see advisory); with files_only, that
+# the catalog could not be read, or used, and that it is older than the PE
+# Master group's settings (see usable_catalog, read_catalog and
+# check_current), which stop the task with catalog; with catalog only, that
+# the group's configuration data for a Code Manager class had no
+# effect because the catalog has Code Manager off (see check_current), that
+# Puppet Server's conf.d has Code Manager settings outside PE's own files (see
+# check_confd), and that a file it checks could not be read. Node group names
+# and ids, file paths, class names, environment names, durations, byte
+# counts, error classes, system error messages, this task's own source lines
+# and this node's certname only, never setting values. The same lines go to stderr, which Bolt shows
+# only with --stream, so peadm::migrate and peadm::util::copy_code_manager_files
+# print them.
 #
 # With the catalog parameter true (peadm::migrate only), it also reads the
 # values that this node's last catalog used for the two Code Manager classes,
@@ -97,6 +103,32 @@ require 'zlib'
 # than carried (NOT_CARRIED), and leaves out those the catalog carries, those
 # that have PE's default value, and those that hold a secret.
 #
+# With the files_only parameter true (peadm::util::copy_code_manager_files,
+# which peadm::add_replica runs to copy them to a new replica; PE-48752), it
+# reads the cached catalog in the same way, and prints instead (see
+# files_to_copy):
+#
+#   {"files": {...}, "not_copied": [...], "catalog": ..., "warnings": [...]}
+#
+#   files: the private key and OAuth token files to copy, by path, each with
+#     what it is ('private key file' or 'OAuth token file', which the plan
+#     checks for): the PE Master group's r10k_private_key, and those that the
+#     catalog's settings name, carried or not. Each one is checked as above
+#     (see check_file), and only those that pass are here, so each path is
+#     safe to print.
+#   not_copied: the files that are not, by where they are named, and why
+#     (and by path, when that is safe to show).
+#   catalog: as above.
+#
+# Not the settings, which the copy does not need. None of its catalog checks
+# fail the task then. A catalog that cannot be used, or cannot be read, or an
+# unexpected error while reading it, leaves only the PE Master group's
+# r10k_private_key; one that is older than the group's settings, or may be
+# out of date, is used all the same: it configured this primary's Code
+# Manager when it was applied. The notes say what is not copied, and what to
+# copy by hand. It does not check the SSH host keys file or conf.d, which the
+# copy does not carry. catalog and files_only cannot both be set.
+#
 # The PE Master node group is found by where it is and what it has (see
 # find_pe_master), and by its name only where that decides between groups or
 # where its position can't be used.
@@ -104,19 +136,25 @@ require 'zlib'
 # On failure, prints {"_error": {...}} and exits 1. Error messages never quote
 # class parameters, configuration data or file contents. Apart from node
 # group names and ids, and the paths of files that settings name (only when a
-# path is absolute, with no '..' segment or control character) and of the
-# files that those, when symbolic links, link to (on the same condition), the
+# path is absolute, with no '..' segment or control character, and does not
+# end in '/') and of the files that those, when symbolic links, link to (on
+# the same condition), the
 # only outside text they quote is an HTTP error body and network, certificate
 # or file error messages.
 #
-# It runs on the old primary under its agent's Ruby, which is 2.5 on PE 2019.8,
-# so it uses no to_h with a block (2.6), no filter_map (2.7), and nothing else
-# newer (see spec/unit/task/get_code_manager_config_spec.rb).
+# It runs on a primary (the old one, for peadm::migrate) under its agent's
+# Ruby, which is 2.5 on PE 2019.8, so it uses no to_h with a block (2.6), no
+# filter_map (2.7), and nothing else newer (see
+# spec/unit/task/get_code_manager_config_spec.rb).
 class GetCodeManagerConfig
   # There is no cached catalog that the task can use. The message says why,
   # without quoting the catalog.
   class CatalogUnavailable < StandardError; end
   private_constant :CatalogUnavailable
+  # There is a cached catalog, but it cannot be read. The message is the
+  # system's reason.
+  class CatalogUnreadable < StandardError; end
+  private_constant :CatalogUnreadable
 
   CARRIED = ['r10k_remote', 'r10k_private_key', 'r10k_known_hosts', 'r10k_git_provider'].freeze
   PROFILE = 'puppet_enterprise::profile::master'
@@ -153,6 +191,7 @@ class GetCodeManagerConfig
   # is carried only when its value differs, so that the new primary still gets
   # PE's defaults.
   UNSET = nil
+
   CATALOG_SETTINGS = {
     CODE_MANAGER => {
       'sources' => UNSET,
@@ -282,6 +321,9 @@ class GetCodeManagerConfig
     'private-key' => :key, 'private_key' => :key, 'github-app-key' => :key, 'github_app_key' => :key,
     'oauth-token' => :token, 'oauth_token' => :token
   }.freeze
+  # What each kind of file is called in the output of files_only. The copy
+  # plan checks for these (its spec compares them), and each kind must have one.
+  FILE_LABELS = { key: 'private key file', token: 'OAuth token file' }.freeze
   MAX_FILE_SIZE = 64 * 1024
   # How read_as_pe_puppet's child ended, other than with 0 (read), and what
   # each means for the file. (Not 1, which Ruby itself exits with on an
@@ -313,23 +355,32 @@ class GetCodeManagerConfig
     exit 1
   end
 
-  # params: the task's parameters. catalog (Boolean) also reads the catalog.
+  # params: the task's parameters. catalog (Boolean) also reads the catalog;
+  # files_only (Boolean) reads it for the files to copy to a new replica
+  # instead.
   def initialize(params = {})
     @catalog = params['catalog'] == true
+    @files_only = params['files_only'] == true
   end
 
   def execute!
+    error!('Set catalog or files_only, not both.', 'peadm/invalid-parameters') if @catalog && @files_only
     pe_master = find_pe_master(groups)
 
     params = set(set(pe_master['classes'])[PROFILE])
     data = set(pe_master['config_data']).transform_values { |value| set(value) }
     profile_settings = data.fetch(PROFILE, {}).merge(params)
     settings = profile_settings.slice(*CARRIED)
-    result = {
-      '_sensitive' => { 'settings' => settings },
-      'not_carried' => not_carried(params, data),
-    }
-    add_catalog(result, settings, data, pe_master, profile_settings['code_manager_auto_configure']) if @catalog
+    group_on = profile_settings['code_manager_auto_configure']
+    if @files_only
+      result = files_to_copy(settings, data, pe_master, group_on)
+    else
+      result = {
+        '_sensitive' => { 'settings' => settings },
+        'not_carried' => not_carried(params, data),
+      }
+      add_catalog(result, settings, data, pe_master, group_on) if @catalog
+    end
     result['warnings'] = warnings unless warnings.empty?
     puts result.to_json
   rescue StandardError => e
@@ -337,7 +388,8 @@ class GetCodeManagerConfig
     # be a setting such as an r10k remote with a credential in it. Instead,
     # give the class, the method or constant name a NameError reports, and the
     # first line of this task in the backtrace (or the first line, if none is).
-    # What the task was reading (add_catalog sets it), or the classifier.
+    # What the task was reading (read_catalog and the methods that call it set
+    # it), or the classifier.
     source, kind = @step || [url, CLASSIFIER_ERROR]
     error!("Unexpected error reading the Code Manager settings from #{source}: #{error_where(e)}", kind)
   end
@@ -398,25 +450,9 @@ class GetCodeManagerConfig
   # group_on: the group's code_manager_auto_configure, if it sets it.
   # @step names what is being read, for an unexpected error.
   def add_catalog(result, settings, data, pe_master, group_on)
-    @step = [catalog_path, CATALOG_ERROR]
-    catalog = usable_catalog
-    if catalog
-      check_current(catalog, data, group_on)
-      advisory("the catalog's age", 'If you changed Code Manager settings since its last Puppet run, set them on the new primary after the ' \
-                                    'migration.') { check_catalog_age(catalog) }
-      advisory("the catalog's environment", 'If you keep Code Manager settings in Hiera data in an environment other than the ' \
-                                            "catalog's, set them on the new primary after the migration.") { check_catalog_environment(catalog) }
-      found = from_catalog(catalog[:classes], catalog[:sensitive], settings)
-    else
-      found = no_findings
-    end
+    catalog, found = read_catalog(settings, data, group_on)
     @step = ['the files the settings name', FILE_ERROR]
-    # A setting carried without its entries that hold a secret still names
-    # the files of all of its entries, by their places in the whole setting.
-    refs = file_refs(found[:carried].merge(found[:secrets].compact).merge(found[:split]))
-    if settings.key?('r10k_private_key')
-      refs << ["#{PROFILE}::r10k_private_key", "#{PROFILE}::r10k_private_key in the PE Master node group #{label(pe_master)}", settings['r10k_private_key'], :key]
-    end
+    refs = named_files(found, settings, pe_master)
     check_files(refs)
     @step = nil
     result['_sensitive']['catalog_settings'] = found[:carried]
@@ -431,26 +467,113 @@ class GetCodeManagerConfig
     result['not_carried'] = (result['not_carried'] - found[:accounted] - result['secrets'] + found[:named]).uniq
   end
 
+  # The output for files_only (see the top of this file): the files to copy
+  # to a new replica, those that are not copied, and which catalog was read.
+  # Not the settings: the copy does not need them, and Bolt prints a task's
+  # raw output with --stream.
+  def files_to_copy(settings, data, pe_master, group_on)
+    catalog, found = read_catalog(settings, data, group_on)
+    @step = ['the files the settings name', FILE_ERROR]
+    files, problems = sort_files(named_files(found, settings, pe_master))
+    @step = nil
+    { 'files' => files, 'not_copied' => problems, 'catalog' => catalog && catalog[:about] }
+  end
+
+  # The cached catalog, checked, or nil (see usable_catalog), and what
+  # from_catalog finds in it. @step names what is being read, for an
+  # unexpected error. With files_only, an unexpected error is a note, and the
+  # files that the PE Master group names are still copied.
+  def read_catalog(settings, data, group_on)
+    @step = [catalog_path, CATALOG_ERROR]
+    catalog = usable_catalog
+    return [nil, no_findings] unless catalog
+    check_current(catalog, data, group_on)
+    advisory("the catalog's age", "If you changed Code Manager settings since its last Puppet run, #{if_changed}.") { check_catalog_age(catalog) }
+    advisory("the catalog's environment", "If you keep Code Manager settings in Hiera data in an environment other than the catalog's, #{if_changed}.") do
+      check_catalog_environment(catalog)
+    end
+    [catalog, from_catalog(catalog[:classes], catalog[:sensitive], settings)]
+  rescue StandardError => e
+    raise unless @files_only
+    # Not e.message, which can quote a value (see execute!).
+    catalog_not_read("could not be used (#{error_where(e)})")
+    [nil, no_findings]
+  end
+
+  # The files that the settings name, as file_refs gives them: those of the
+  # catalog's settings, carried or not, and the PE Master group's
+  # r10k_private_key. A setting carried without its entries that hold a
+  # secret still names the files of all of its entries, by their places in
+  # the whole setting.
+  def named_files(found, settings, pe_master)
+    refs = file_refs(found[:carried].merge(found[:secrets].compact).merge(found[:split]))
+    if settings.key?('r10k_private_key')
+      refs << ["#{PROFILE}::r10k_private_key", "#{PROFILE}::r10k_private_key in the PE Master node group #{label(pe_master)}", settings['r10k_private_key'], :key]
+    end
+    refs
+  end
+
   # The cached catalog (see catalog_classes), or nil, with a note that says
   # why, when there is none that the task can use. peadm::migrate then carries
   # the PE Master group's settings only, and says what that leaves out,
   # rather than stop a migration that may not need the catalog, such as one
-  # that has its Code Manager settings in the group's r10k settings only.
+  # that has its Code Manager settings in the group's r10k settings only. A
+  # catalog that cannot be read fails the task, since running Puppet would
+  # not fix that, except with files_only: the new replica is already
+  # provisioned, so the copy goes on with what it has.
   def usable_catalog
     catalog_classes
+  rescue CatalogUnreadable => e
+    error!("Could not read the catalog cached at #{catalog_path}: #{e.message}.", CATALOG_ERROR) unless @files_only
+    catalog_not_read("could not be read (#{e.message})")
+    nil
   rescue CatalogUnavailable => e
-    note("The catalog that this node's agent cached, #{catalog_path}, #{e.message}, so the Code Manager settings that it used were not read.")
+    catalog_not_read(e.message)
     nil
   end
 
+  # Notes that the cached catalog was not used, and why (never quoting it).
+  def catalog_not_read(why)
+    note("The catalog that this node's agent cached, #{catalog_path}, #{why}, #{not_read}")
+  end
+
+  # The end of the note that the catalog was not read.
+  def not_read
+    return 'so the Code Manager settings that it used were not read.' unless @files_only
+    "so the Code Manager settings that it used were not read, and of the files that they name only the PE Master node group's " \
+      'r10k_private_key, if it has one, is copied to the new replica. Copy any other private key or OAuth token file that Code Manager ' \
+      "settings on #{certname} name (such as git_private_key) #{to_replica}."
+  end
+
+  # Where a file goes when the operator copies it to the new replica.
+  def to_replica
+    "from #{certname} to the new replica yourself, to the same path, owned by pe-puppet with mode 0600"
+  end
+
+  # The end of a note about Code Manager settings that the catalog may not
+  # have: which ones (settings), and how to have them carried (to_carry), or,
+  # with files_only, that the files they name are not copied.
+  def missed(settings, to_carry)
+    return "#{settings} were not read, so the files that they name are not copied: copy those #{to_replica}." if @files_only
+    "#{settings} are not carried: set them on the new primary after the migration (to have them carried, #{to_carry})."
+  end
+
+  # What to do about Code Manager settings changed since the catalog was
+  # compiled, when the task could not check whether it was.
+  def if_changed
+    return "copy the files that they name #{to_replica}" if @files_only
+    'set them on the new primary after the migration'
+  end
+
   # What from_catalog finds in a catalog with no Code Manager settings, and
-  # what add_catalog uses without a catalog. A new Hash each time: from_catalog
+  # what read_catalog returns without a catalog. A new Hash each time: from_catalog
   # fills it in.
   def no_findings
     { carried: {}, accounted: [], named: [], secrets: {}, secret_entries: {}, split: {} }
   end
 
-  # Fails if the cached catalog is older than the PE Master group's settings.
+  # Fails if the cached catalog is older than the PE Master group's settings
+  # (with files_only, notes it instead).
   # The group's configuration data outranks Hiera data in the control repo
   # and pe.conf, so where it sets one of the settings the catalog has, the
   # catalog used its value, unless it was compiled before the data changed.
@@ -478,9 +601,12 @@ class GetCodeManagerConfig
     both_boolean = [group_on, catalog_on].all? { |on| [true, false].include?(on) }
     old.unshift("#{PROFILE}::code_manager_auto_configure") if both_boolean && group_on != catalog_on
     unless old.empty?
-      error!("The catalog cached at #{catalog_path} is older than the PE Master node group's settings, which have other values " \
-             "for: #{old.join(', ')}. Run Puppet on #{certname}, then try again.", CATALOG_OLD)
+      older = "The catalog cached at #{catalog_path} is older than the PE Master node group's settings, which have other values for: #{old.join(', ')}."
+      error!("#{older} Run Puppet on #{certname}, then try again.", CATALOG_OLD) unless @files_only
+      note("#{older} #{missed('Code Manager settings changed since then', nil)}")
     end
+    # The rest is about what the migration carries.
+    return if @files_only
     unused = skipped.reject { |klass| data.fetch(klass, {}).empty? }
     return if unused.empty?
     note("The catalog cached at #{catalog_path} has Code Manager off, so the PE Master node group's configuration data for " \
@@ -489,8 +615,8 @@ class GetCodeManagerConfig
   end
 
   # These two note when the catalog may not have Code Manager settings
-  # changed since it was compiled. Neither stops the migration, as the
-  # catalog may still be the one wanted, and the plan prints their notes
+  # changed since it was compiled. Neither stops the migration or the copy, as
+  # the catalog may still be the one wanted; peadm::migrate prints their notes
   # again when the migration finishes, so their advice holds then too.
   #
   # When the catalog is older than twice the agent's run interval, the agent
@@ -502,8 +628,8 @@ class GetCodeManagerConfig
     age = now - catalog[:cached_at]
     return unless interval > 0 && age > 2 * interval
     note("The catalog cached at #{catalog_path} is #{duration(age)} old, more than twice the agent's run interval (#{duration(interval)}) " \
-         "on #{certname}, so its agent may be disabled, failing or in noop mode. Code Manager settings changed since then are not carried: set them on " \
-         "the new primary after the migration (to have them carried, run Puppet on #{certname} before running peadm::migrate).")
+         "on #{certname}, so its agent may be disabled, failing or in noop mode. " \
+         "#{missed('Code Manager settings changed since then', "run Puppet on #{certname} before running peadm::migrate")}")
   end
 
   # When the catalog was compiled in an environment other than the one the
@@ -513,9 +639,8 @@ class GetCodeManagerConfig
     environment = printable(agent_setting(:environment))
     return if environment.empty? || environment == catalog[:environment]
     note("The catalog cached at #{catalog_path} was compiled in the environment '#{catalog[:environment]}', but the agent on #{certname} " \
-         "is set to '#{environment}' (expected where the classifier sets its environment). Code Manager settings in Hiera data in " \
-         "'#{environment}' only are not carried: set them on the new primary after the migration (to have them carried, run Puppet on " \
-         "#{certname} in that environment before running peadm::migrate).")
+         "is set to '#{environment}' (expected where the classifier sets its environment). " \
+         "#{missed("Code Manager settings in Hiera data in '#{environment}' only", "run Puppet on #{certname} in that environment before running peadm::migrate")}")
   end
 
   # A time in seconds, in whole minutes, hours or days.
@@ -538,7 +663,7 @@ class GetCodeManagerConfig
   rescue Puppet::Settings::SettingsError => e
     # Not e.message, which can quote the setting's value.
     note("The agent's #{name} setting on #{certname} is not valid (#{e.class}), so the catalog was not checked against it. If you changed " \
-         'Code Manager settings since its last Puppet run, set them on the new primary after the migration.')
+         "Code Manager settings since its last Puppet run, #{if_changed}.")
     nil
   end
 
@@ -840,28 +965,9 @@ class GetCodeManagerConfig
   end
 
   # Fails, listing every file that is not one for peadm::migrate to copy, as
-  # root, to the same path on the new primary, by where it is named, and by
-  # its path when that is safe to show (see check_file). Notes, once each, the
-  # files to copy that any user can read or write (see mode_note).
+  # root, to the same path on the new primary (see sort_files).
   def check_files(refs)
-    problems = []
-    noted = []
-    refs.each do |_setting, where, path, kind|
-      what = (kind == :token) ? 'OAuth token file' : 'private key file'
-      unless safe_path?(path)
-        problems << "the #{what} named by #{where}, which is not an absolute path with no '..' segment or control character (its value is not printed)"
-        next
-      end
-      checked = check_file(path, kind)
-      if checked[:problem]
-        problems << "the #{what} #{path} named by #{where}: #{checked[:problem]}"
-        next
-      end
-      next if checked[:note].nil? || noted.include?(path)
-      noted << path
-      note("The #{what} #{path} named by #{where} on #{certname} #{checked[:note]}. It is copied all the same, to a " \
-           'regular file with mode 0600 at the same path on the new primary, which the migration gives to pe-puppet after the install.')
-    end
+    _files, problems = sort_files(refs)
     return if problems.empty?
     unchecked = ''
     unchecked = ' A file that could not be checked may be fine: fix the cause, then try again.' if problems.any? { |problem| problem.include?(UNCHECKED) }
@@ -871,29 +977,71 @@ class GetCodeManagerConfig
            "has the change (deploy the control repo first if the setting is in Hiera data there).#{unchecked}", FILE_ERROR)
   end
 
-  # An absolute path with no '..' segment or control, format, line or
-  # paragraph separator character, as peadm::migrate checks a key path.
-  def safe_path?(path)
-    path.is_a?(String) && path.start_with?('/') && !path.split('/').include?('..') && !path.match?(%r{[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]})
+  # Checks each file (see check_file). Returns the files to copy, by path,
+  # each with what it is, and a problem for each file that is not one to copy:
+  # where it is named, its path when that is safe to show, and why. A path
+  # that one setting names as a key and another as a token is copied only if
+  # it passes both checks. Notes, once each, the files to copy that any user
+  # can read or write (see mode_note).
+  def sort_files(refs)
+    files = {}
+    problems = []
+    failed = []
+    mode_notes = {}
+    refs.each do |_setting, where, path, kind|
+      what = FILE_LABELS.fetch(kind)
+      unless safe_path?(path)
+        problems << "the #{what} named by #{where}, which is not an absolute path with no '..' segment or control character, that does not end in '/' (its value is not printed)"
+        next
+      end
+      checked = check_file(path, kind)
+      if checked[:problem]
+        problems << "the #{what} #{path} named by #{where}: #{checked[:problem]}"
+        failed << path
+        next
+      end
+      files[path] ||= what
+      next if checked[:note].nil?
+      mode_notes[path] ||= "The #{what} #{path} named by #{where} on #{certname} #{checked[:note]}. It is copied all the same, #{copied_as}."
+    end
+    files = files.reject { |path, _what| failed.include?(path) }
+    mode_notes.each { |path, text| note(text) if files.key?(path) }
+    [files, problems]
   end
 
-  # Checks a file at a safe_path? for check_files. Returns { problem: why it
+  # How a file to copy is copied, for a note about it.
+  def copied_as
+    return 'to a regular file with mode 0600 at the same path on the new replica, owned by pe-puppet' if @files_only
+    'to a regular file with mode 0600 at the same path on the new primary, which the migration gives to pe-puppet after the install'
+  end
+
+  # An absolute path, in valid UTF-8, with no '..' segment or control,
+  # format, line or paragraph separator character, that does not end in '/':
+  # the check of Peadm::Code_manager_file_path, which peadm::migrate and
+  # peadm::util::copy_code_manager_files make again
+  # (spec/type_aliases/code_manager_file_path_spec.rb compares them).
+  def safe_path?(path)
+    path.is_a?(String) && path.valid_encoding? && path.start_with?('/') && !path.end_with?('/') && !path.split('/').include?('..') &&
+      !path.match?(%r{[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]})
+  end
+
+  # Checks a file at a safe_path? for sort_files. Returns { problem: why it
   # is not one to copy }, or { note: what the operator may want to know about
   # one to copy, or nil }. What is read is never quoted.
   #
-  # A file to copy is not a symbolic link: peadm::migrate copies it by its
-  # path later, and with Bolt's run-as that copies a link itself (the problem
-  # names the file it links to, to name in the setting instead, when that is
-  # safe to show). It is a regular file, not empty (as files in /proc look),
-  # of at most MAX_FILE_SIZE bytes, that pe-puppet, which Code Manager runs
+  # A file to copy is not a symbolic link: it is copied by its path later, and
+  # with Bolt's run-as that copies a link itself (the problem names the file
+  # it links to, to name in the setting instead, when that is safe to show).
+  # It is a regular file, not empty (as files in /proc look), of at most
+  # MAX_FILE_SIZE bytes, that pe-puppet, which Code Manager runs
   # as, can read (see read_as_pe_puppet). A private key must begin one on its
   # first line. A token file must hold one token, in the characters r10k
   # allows in one, and its mode must not let others read it: an OAuth token
   # file never needs that, and a system file of one line, such as
   # /etc/hostname, looks like one. These checks keep a setting that names a
   # system file by mistake, such as an SSH host key, from replacing it on the
-  # new primary; they do not stop a user who can write the file's directory
-  # from swapping it before peadm::migrate copies it. A private key that
+  # new primary or replica; they do not stop a user who can write the file's
+  # directory from swapping it before it is copied. A private key that
   # others can read or write, or a token file that others can write, is
   # copied all the same, with a note: before PE-49231, peadm::migrate copied
   # the PE Master group's deploy key without any check.
@@ -1030,6 +1178,7 @@ class GetCodeManagerConfig
   # Raises CatalogUnavailable if there is no catalog for this node with the
   # profile class, so that usable_catalog notes that rather than silently
   # reading no settings. Its message says why, and never quotes the catalog.
+  # Raises CatalogUnreadable if there is one that cannot be read.
   def catalog_classes
     catalog = parse_catalog(File.read(catalog_path))
     resources = catalog.is_a?(Hash) ? catalog['resources'] : nil
@@ -1055,8 +1204,9 @@ class GetCodeManagerConfig
   rescue Errno::ENOENT
     raise CatalogUnavailable, 'does not exist'
   rescue SystemCallError => e
-    # Not a missing catalog, which running Puppet would replace.
-    error!("Could not read the catalog cached at #{catalog_path}: #{SystemCallError.new(nil, e.errno).message}.", CATALOG_ERROR)
+    # Not a missing catalog, which running Puppet would replace. Not
+    # e.message, which quotes the path as it is.
+    raise CatalogUnreadable, SystemCallError.new(nil, e.errno).message
   end
 
   # The cached catalog's text, parsed as UTF-8, which Puppet writes, whatever

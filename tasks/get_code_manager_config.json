@@ -1,9 +1,13 @@
 {
-  "description": "Run on a PE primary to read its Code Manager settings from the PE Master node group and, with catalog, from its last cached catalog.",
+  "description": "Run on a PE primary to read its Code Manager settings, or, with files_only, the key and token files they name.",
   "parameters": {
     "catalog": {
       "type": "Optional[Boolean]",
-      "description": "Also read the values that the two Code Manager classes had in the catalog this primary's agent last cached, wherever they were set; name those that hold a secret (for sources and git_repositories, only the entries that hold one, unless all do); check the private key and OAuth token files they name, and the PE Master group's r10k_private_key; list the SSH host keys file's hosts; and note an old catalog or one from another environment, a file to copy that any user can read or write, or Code Manager settings in a Puppet Server conf.d file other than PE's own. Without a cached catalog it can use (missing, not a catalog, not this primary's, or with no puppet_enterprise::profile::master class), notes why and returns the PE Master group's settings only. Fails if the catalog cannot be read or is older than the PE Master group's settings, or if a file is not one to copy. peadm::migrate sets it."
+      "description": "Also read the values that the two Code Manager classes had in the catalog this primary's agent last cached, wherever they were set; name those that hold a secret (for sources and git_repositories, only the entries that hold one, unless all do); check the private key and OAuth token files they name, and the PE Master group's r10k_private_key; list the SSH host keys file's hosts; and note an old catalog or one from another environment, a file to copy that any user can read or write, or Code Manager settings in a Puppet Server conf.d file other than PE's own. Without a cached catalog it can use (missing, not a catalog, not this primary's, or with no puppet_enterprise::profile::master class), notes why and returns the PE Master group's settings only. Fails if the catalog cannot be read or is older than the PE Master group's settings, or if a file is not one to copy. peadm::migrate sets it. Not with files_only."
+    },
+    "files_only": {
+      "type": "Optional[Boolean]",
+      "description": "Instead of the settings, return the private key and OAuth token files to copy to a new replica: the PE Master group's r10k_private_key, and those that the settings in this primary's last cached catalog name. Each is checked as with catalog, and one that is not to be copied is listed, with why, in not_copied. None of the catalog's checks fails the task: without a catalog it can use, with one that cannot be read, or after an unexpected error reading it, it notes why and returns the PE Master group's r10k_private_key only, and it notes a catalog that is old, from another environment, or older than the PE Master group's settings. Not with catalog. peadm::util::copy_code_manager_files, which peadm::add_replica runs, sets it."
     }
   },
   "input_method": "stdin",
