@@ -54,7 +54,8 @@ class TransformClassificationGroups
     # has been imported yet, so restoring again is safe; the migrate steps
     # after the restore then still have to be run.
     rest = 'then do the peadm::migrate steps that come after the restore: purge the old infrastructure nodes ' \
-           "('puppet node purge' on the new primary), add_database, add_replica and upgrade as needed, " \
+           "('puppet node purge' on the new primary), then run 'puppet agent -t' on the new primary, " \
+           'add_database, add_replica and upgrade as needed, ' \
            "and 'puppet agent --enable' on the new hosts."
     source_fix = 'Fix it on the source primary, take a new backup (peadm::backup backup_type=migration), copy it to ' \
                  "the new primary, restore it with peadm::restore restore_type=migration, and #{rest}"
