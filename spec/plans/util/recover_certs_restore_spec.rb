@@ -32,14 +32,17 @@ describe 'peadm::util::recover_certs_restore' do
 
   # Runs the plan with a failed certs restore and returns the plan result and
   # the recovery script it ran (nil if none).
-  # With recovery_error:, the recovery script fails with that text on stderr.
-  def run_recovery(output: signer_error, ca_database: true, recovery_error: nil)
+  # With recovery_error:, the recovery script fails with that text on stderr;
+  # with connection_error:, Bolt loses the connection while running it.
+  def run_recovery(output: signer_error, ca_database: true, recovery_error: nil, connection_error: nil)
     allow_out_message
     script = nil
     allow_any_command.return do |targets:, command:, **|
       script = command
       Bolt::ResultSet.new(targets.map do |t|
-        if recovery_error
+        if connection_error
+          Bolt::Result.from_exception(t, Bolt::Node::ConnectError.new(connection_error, 'CONNECT_ERROR'))
+        elsif recovery_error
           Bolt::Result.new(t, value: { 'stdout' => '', 'stderr' => recovery_error, 'exit_code' => 1 },
                               error: { 'msg' => 'The command failed with exit code 1',
                                        'kind' => 'puppetlabs.tasks/command-error', 'details' => { 'exit_code' => 1 } })
@@ -58,7 +61,7 @@ describe 'peadm::util::recover_certs_restore' do
   # after issuing a host certificate (unless cert: false) and, on success,
   # rewriting bootstrap.cfg. With sleep:, it waits that long first and the
   # script is sent `signal`.
-  def run_script(script, rc: 2, cert: true, sleep: nil, signal: nil, bootstrap_content: original_bootstrap)
+  def run_script(script, rc: 2, cert: true, sleep: nil, signal: nil, bootstrap_content: original_bootstrap, mv_fails: false)
     File.write(bootstrap, bootstrap_content)
     bin = "#{dir}/bin"
     FileUtils.mkdir_p(bin)
@@ -84,6 +87,7 @@ describe 'peadm::util::recover_certs_restore' do
       if [ "$1" = -i ] && [ "$(uname)" = Darwin ]; then shift; exec /usr/bin/sed -i '' "$@"; fi
       exec /usr/bin/sed "$@"
     SH
+    File.write("#{bin}/mv", "#!/bin/sh\nexit 1\n") if mv_fails
     Dir.glob("#{bin}/*").each { |f| File.chmod(0o755, f) }
     local = script.gsub('/etc/puppetlabs/puppetserver/bootstrap.cfg', bootstrap).gsub('/opt/puppetlabs/bin/', "#{bin}/")
     env = { 'PATH' => "#{bin}:/usr/bin:/bin" }
@@ -103,7 +107,8 @@ describe 'peadm::util::recover_certs_restore' do
       Process.wait(pid)
       $CHILD_STATUS.exitstatus
     else
-      _out, _err, status = Open3.capture3(env, shell, '-c', local)
+      _out, err, status = Open3.capture3(env, shell, '-c', local)
+      File.write("#{dir}/stderr", err)
       status.exitstatus
     end
   end
@@ -156,16 +161,27 @@ describe 'peadm::util::recover_certs_restore' do
     expect(script).not_to be_nil
   end
 
-  # Bolt's own message is only "The command failed with exit code N"; the
-  # script says on stderr why it stopped.
+  # The plan's error carries why the script stopped (its stderr), not Bolt's
+  # generic "The command failed with exit code N", and says what to check on
+  # the primary rather than promising that a re-run works.
   it "fails with the recovery script's output when configuring again fails" do
     result, script = run_recovery(recovery_error: 'puppet-infrastructure configure exited 1')
     expect(script).not_to be_nil
     expect(result).not_to be_ok
     expect(result.value.kind).to eq('peadm/ca-recovery-failed')
-    expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: puppet-infrastructure configure exited 1.')
-    expect(result.value.msg).to include('/etc/puppetlabs/puppetserver/bootstrap.cfg back as it was', 'before running the restore again')
+    expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: puppet-infrastructure configure exited 1 The step exited 1.')
+    expect(result.value.msg).to include('/etc/puppetlabs/puppetserver/bootstrap.cfg on primary', '# peadm-restore:', 'bootstrap.cfg.peadm-restore')
     expect(result.value.details).to include('exit_code' => 1, 'target' => 'primary')
+  end
+
+  # A dropped connection gives no output and no exit code: the plan can't
+  # tell whether the script is still running, finished or never started.
+  it "reports Bolt's error, and that the step's outcome is unknown, when the connection drops" do
+    result, = run_recovery(connection_error: 'Failed to connect to primary: connection refused')
+    expect(result.value.kind).to eq('peadm/ca-recovery-failed')
+    expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: Failed to connect to primary: connection refused ' \
+                                           'Bolt lost track of the step, so it may still be running on primary, may have finished, or may not have started.')
+    expect(result.value.details).to include('exit_code' => nil, 'target' => 'primary')
   end
 
   context 'the recovery script' do
@@ -186,6 +202,14 @@ describe 'peadm::util::recover_certs_restore' do
       expect(run_script(script, rc: 1)).to eq(1)
       expect(File.read(bootstrap)).to eq(original_bootstrap)
       expect(File.exist?("#{bootstrap}.peadm-restore")).to be false
+    end
+
+    it 'says bootstrap.cfg was put back only when it was' do
+      expect(run_script(script, rc: 1)).to eq(1)
+      expect(File.read("#{dir}/stderr")).to include("#{bootstrap} was put back")
+      expect(run_script(script, rc: 1, mv_fails: true)).to eq(1)
+      expect(File.read("#{dir}/stderr")).to include("Could not put #{bootstrap} back; the original is #{bootstrap}.peadm-restore")
+      expect(File.read("#{dir}/stderr")).not_to include('was put back')
     end
 
     it 'puts bootstrap.cfg back and fails when configure issues no host certificate' do

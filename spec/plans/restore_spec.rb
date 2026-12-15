@@ -387,7 +387,7 @@ describe 'peadm::restore' do
 
         expect(result).not_to be_ok
         expect(result.value.kind).to eq('peadm/ca-recovery-failed')
-        expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: Error: configure failed.')
+        expect(result.value.msg).to include('Error: configure failed')
         expect(call_log.count { |c| c.include?(recovery_marker) }).to eq(1)
         expect(call_log).not_to include('/opt/puppetlabs/bin/puppetserver ca storage --import')
       end

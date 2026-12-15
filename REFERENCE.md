@@ -173,8 +173,7 @@ fails the plan before anything has been changed.
 * `peadm::util::db_purge`
 * `peadm::util::insert_csr_extension_requests`
 * `peadm::util::recover_certs_restore`: Handle a failed `puppet-backup restore --scope=certs` on a primary:
-recover from the CA database signer failure, or fail with puppet-backup's
-own output.
+recover from the CA database signer failure, or fail the plan.
 * `peadm::util::retrieve_and_upload`
 * `peadm::util::sanitize_pg_pe_conf`
 * `peadm::util::update_classification`: Configure classification

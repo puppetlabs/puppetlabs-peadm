@@ -1,8 +1,7 @@
 # @api private
 #
 # @summary Handle a failed `puppet-backup restore --scope=certs` on a primary:
-#   recover from the CA database signer failure, or fail with puppet-backup's
-#   own output.
+#   recover from the CA database signer failure, or fail the plan.
 #
 # From puppetserver-ca 2.8.9 (PE 2025.12.2 / 2026.0.2), `puppetserver ca
 # generate --ca-client` on a database-backed CA signs through the CA database
@@ -72,7 +71,7 @@ plan peadm::util::recover_certs_restore(
     /opt/puppetlabs/bin/puppet agent --enable
     cp -p "\$bootstrap" "\$bootstrap.peadm-restore"
     # Any failure from here on puts bootstrap.cfg back as it was.
-    trap 'mv -f "\$bootstrap.peadm-restore" "\$bootstrap"; echo "\$bootstrap was put back" >&2' EXIT
+    trap 'mv -f "\$bootstrap.peadm-restore" "\$bootstrap" && echo "\$bootstrap was put back" >&2 || echo "Could not put \$bootstrap back; the original is \$bootstrap.peadm-restore" >&2' EXIT
     # So does a signal: SIGPIPE when the connection drops (Bolt runs commands
     # without a terminal, so there is no hang-up), or HUP, INT or TERM.
     trap 'exit 1' HUP INT TERM PIPE
@@ -100,15 +99,27 @@ plan peadm::util::recover_certs_restore(
   # lint:endignore
 
   # Bolt's own message is only "The command failed with exit code N"; the
-  # script says on stderr why it stopped.
+  # script says on stderr why it stopped. Whether the primary can simply be
+  # restored again depends on the caller and on how far the script got, so
+  # say what to check rather than what to run next.
   unless $recovery.ok {
     $certname = $target.peadm::certname()
+    $exit_code = $recovery.value['exit_code']
+    # A dropped connection or a timeout gives no exit code: the script may
+    # still be running, may have finished, or may not have started.
+    $outcome = $exit_code ? {
+      undef   => "Bolt lost track of the step, so it may still be running on ${certname}, may have finished, or may not have started.",
+      default => "The step exited ${exit_code}.",
+    }
     # lint:ignore:strict_indent
-    fail_plan(@("MSG"/L), 'peadm/ca-recovery-failed', { 'exit_code' => $recovery.value['exit_code'], 'target' => $certname })
+    fail_plan(@("MSG"/L), 'peadm/ca-recovery-failed', { 'exit_code' => $exit_code, 'target' => $certname })
       Configuring ${certname} again from the restored CA files failed: \
-      ${peadm::result_output($recovery, 600)}. On failure this step puts \
-      /etc/puppetlabs/puppetserver/bootstrap.cfg back as it was. Fix the \
-      reported problem before running the restore again.
+      ${peadm::result_output($recovery, 600)} ${outcome} Before going on, check \
+      /etc/puppetlabs/puppetserver/bootstrap.cfg on ${certname}: the step \
+      comments its database-storage-service line out ("# peadm-restore:") and \
+      keeps the original as bootstrap.cfg.peadm-restore until it finishes or \
+      puts the original back. If either is still there, the original was not \
+      put back.
       |- MSG
     # lint:endignore
   }

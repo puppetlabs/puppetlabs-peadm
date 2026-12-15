@@ -166,7 +166,7 @@ describe 'peadm::restore_ca' do
       result, call_log = run_with(restore_error: signer_error, fail: :recovery)
       expect(result).not_to be_ok
       expect(result.value.kind).to eq('peadm/ca-recovery-failed')
-      expect(result.value.msg).to start_with('Configuring myserver.example.com again from the restored CA files failed: Error: configure failed.')
+      expect(result.value.msg).to include('Error: configure failed')
       expect(call_log).not_to include(:runonce, ca_import)
     end
 

@@ -42,7 +42,8 @@ plan peadm::restore_ca(
 
   unless $certs_restore.ok {
     # Returns only when it recovered from the CA database signer failure;
-    # otherwise it fails the plan with puppet-backup's own output.
+    # otherwise it fails the plan, with puppet-backup's output or, when
+    # configuring again fails, with peadm/ca-recovery-failed.
     run_plan('peadm::util::recover_certs_restore',
       certs_restore => $certs_restore,
       ca_database   => $ca_backend == 'database',
