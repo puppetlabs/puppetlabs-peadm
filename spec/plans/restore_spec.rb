@@ -386,8 +386,8 @@ describe 'peadm::restore' do
         result = run_plan('peadm::restore', migration_params)
 
         expect(result).not_to be_ok
-        # Not caught: Bolt's run failure, with the configure output, ends the plan.
-        expect(result.value.kind).to eq('bolt/run-failure')
+        expect(result.value.kind).to eq('peadm/ca-recovery-failed')
+        expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: Error: configure failed.')
         expect(call_log.count { |c| c.include?(recovery_marker) }).to eq(1)
         expect(call_log).not_to include('/opt/puppetlabs/bin/puppetserver ca storage --import')
       end

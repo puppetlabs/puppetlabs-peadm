@@ -32,12 +32,21 @@ describe 'peadm::util::recover_certs_restore' do
 
   # Runs the plan with a failed certs restore and returns the plan result and
   # the recovery script it ran (nil if none).
-  def run_recovery(output: signer_error, ca_database: true)
+  # With recovery_error:, the recovery script fails with that text on stderr.
+  def run_recovery(output: signer_error, ca_database: true, recovery_error: nil)
     allow_out_message
     script = nil
     allow_any_command.return do |targets:, command:, **|
       script = command
-      Bolt::ResultSet.new(targets.map { |t| Bolt::Result.new(t, value: { 'stdout' => '' }) })
+      Bolt::ResultSet.new(targets.map do |t|
+        if recovery_error
+          Bolt::Result.new(t, value: { 'stdout' => '', 'stderr' => recovery_error, 'exit_code' => 1 },
+                              error: { 'msg' => 'The command failed with exit code 1',
+                                       'kind' => 'puppetlabs.tasks/command-error', 'details' => { 'exit_code' => 1 } })
+        else
+          Bolt::Result.new(t, value: { 'stdout' => '' })
+        end
+      end)
     end
     result = run_plan('peadm::util::recover_certs_restore', 'certs_restore' => failed_restore(output), 'ca_database' => ca_database)
     [result, script]
@@ -145,6 +154,18 @@ describe 'peadm::util::recover_certs_restore' do
     result, script = run_recovery(output: signer_error + ("Notice: Skipping because of failed dependencies\n" * 40))
     expect(result).to be_ok
     expect(script).not_to be_nil
+  end
+
+  # Bolt's own message is only "The command failed with exit code N"; the
+  # script says on stderr why it stopped.
+  it "fails with the recovery script's output when configuring again fails" do
+    result, script = run_recovery(recovery_error: 'puppet-infrastructure configure exited 1')
+    expect(script).not_to be_nil
+    expect(result).not_to be_ok
+    expect(result.value.kind).to eq('peadm/ca-recovery-failed')
+    expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: puppet-infrastructure configure exited 1.')
+    expect(result.value.msg).to include('/etc/puppetlabs/puppetserver/bootstrap.cfg back as it was', 'before running the restore again')
+    expect(result.value.details).to include('exit_code' => 1, 'target' => 'primary')
   end
 
   context 'the recovery script' do

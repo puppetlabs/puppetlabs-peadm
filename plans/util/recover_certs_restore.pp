@@ -41,7 +41,9 @@
 #   afterwards. Only then is the signer failure recovered from; otherwise every
 #   failure fails the plan.
 #
-# @return [Undef] Only when it recovered; otherwise it fails the plan.
+# @return [Undef] Only when it recovered. Otherwise it fails the plan: with
+#   puppet-backup's output when it didn't try to recover, or with kind
+#   `peadm/ca-recovery-failed` and the recovery's output when that failed.
 plan peadm::util::recover_certs_restore(
   ResultSet $certs_restore,
   Boolean   $ca_database,
@@ -64,7 +66,7 @@ plan peadm::util::recover_certs_restore(
   out::message('# The certs restore could not sign through the CA database; configuring again with the restored CA files')
   out::message("puppet-backup reported: ${detail}")
   # lint:ignore:strict_indent
-  run_command(@("CMD"/L$), $target)
+  $recovery = run_command(@("CMD"/L$), $target, { '_catch_errors' => true }).first
     set -eu
     bootstrap=/etc/puppetlabs/puppetserver/bootstrap.cfg
     /opt/puppetlabs/bin/puppet agent --enable
@@ -96,4 +98,18 @@ plan peadm::util::recover_certs_restore(
     rm -f "\$bootstrap.peadm-restore"
     | CMD
   # lint:endignore
+
+  # Bolt's own message is only "The command failed with exit code N"; the
+  # script says on stderr why it stopped.
+  unless $recovery.ok {
+    $certname = $target.peadm::certname()
+    # lint:ignore:strict_indent
+    fail_plan(@("MSG"/L), 'peadm/ca-recovery-failed', { 'exit_code' => $recovery.value['exit_code'], 'target' => $certname })
+      Configuring ${certname} again from the restored CA files failed: \
+      ${peadm::result_output($recovery, 600)}. On failure this step puts \
+      /etc/puppetlabs/puppetserver/bootstrap.cfg back as it was. Fix the \
+      reported problem before running the restore again.
+      |- MSG
+    # lint:endignore
+  }
 }
