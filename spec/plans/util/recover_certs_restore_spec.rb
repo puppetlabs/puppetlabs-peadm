@@ -199,9 +199,17 @@ describe 'peadm::util::recover_certs_restore' do
   end
 
   # The message points at the doc's section by its heading.
-  it 'points at a section the documentation has' do
+  # Read from the plan's own messages, so renaming the section or changing
+  # the command in one place but not the other fails here.
+  it 'points at a section, and a pgrep command, the documentation has' do
     doc = File.read(File.expand_path('../../../documentation/backup_restore_ca.md', __dir__))
-    expect(doc).to include('#### If configuring again fails', "pgrep -f '[p]eadm-restore|[p]uppet-infrastructure'")
+    [{ recovery_error: 'configure exited 1' }, { connection_error: 'connection refused' }].each do |failure|
+      msg = run_recovery(**failure).first.value.msg
+      expect(doc).to include("#### #{msg[%r{under "([^"]+)" in documentation/backup_restore_ca\.md}, 1]}")
+    end
+    command = run_recovery(connection_error: 'connection refused').first.value.msg[%r{`(pgrep [^`]+)`}, 1]
+    expect(command).not_to be_nil
+    expect(doc).to include("`#{command}`")
   end
 
   context 'the recovery script' do

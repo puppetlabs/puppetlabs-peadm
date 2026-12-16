@@ -62,8 +62,9 @@ plan peadm::restore_ca(
       the reported problem, then on the primary: run `puppet agent -t`, check \
       that /etc/puppetlabs/puppetserver/bootstrap.cfg loads \
       database-storage-service (set the ca_storage_backend classification if \
-      not), then run `puppetserver ca storage --import`. Don't run \
-      peadm::restore_ca again.
+      not), restart pe-puppetserver (`systemctl restart pe-puppetserver`) so \
+      it loads that bootstrap.cfg, then run `puppetserver ca storage --import`. \
+      Don't run peadm::restore_ca again.
       |- MSG
     # lint:endignore
 

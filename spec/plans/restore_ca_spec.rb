@@ -184,7 +184,7 @@ describe 'peadm::restore_ca' do
         expect(result).not_to be_ok
         expect(result.value.kind).to eq('peadm/ca-restore-incomplete')
         expect(result.value.msg).to start_with(message)
-        expect(result.value.msg).to include('myserver.example.com', 'puppet agent -t', 'puppetserver ca storage --import', "Don't run peadm::restore_ca again")
+        expect(result.value.msg).to include('myserver.example.com', 'puppet agent -t', 'systemctl restart pe-puppetserver', 'puppetserver ca storage --import', "Don't run peadm::restore_ca again")
         expect(call_log).not_to include(ca_import) unless step == :import
       end
     end
