@@ -204,8 +204,9 @@ describe 'peadm::util::recover_certs_restore' do
   it 'points at a section, and a pgrep command, the documentation has' do
     doc = File.read(File.expand_path('../../../documentation/backup_restore_ca.md', __dir__))
     [{ recovery_error: 'configure exited 1' }, { connection_error: 'connection refused' }].each do |failure|
-      msg = run_recovery(**failure).first.value.msg
-      expect(doc).to include("#### #{msg[%r{under "([^"]+)" in documentation/backup_restore_ca\.md}, 1]}")
+      heading = run_recovery(**failure).first.value.msg[%r{under "([^"]+)" in documentation/backup_restore_ca\.md}, 1]
+      expect(heading).not_to be_nil
+      expect(doc).to include("#### #{heading}\n")
     end
     command = run_recovery(connection_error: 'connection refused').first.value.msg[%r{`(pgrep [^`]+)`}, 1]
     expect(command).not_to be_nil
