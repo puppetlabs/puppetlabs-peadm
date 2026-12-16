@@ -79,7 +79,14 @@ plan peadm::util::recover_certs_restore(
     }
     # Any failure from here on tries to put bootstrap.cfg back as it was, and
     # says so if it couldn't.
-    trap 'if mv -f "\$bootstrap.peadm-restore" "\$bootstrap"; then echo "\$bootstrap was put back" >&2; else echo "Could not put \$bootstrap back; the original is \$bootstrap.peadm-restore" >&2; fi' EXIT
+    put_bootstrap_back() {
+      if mv -f "\$bootstrap.peadm-restore" "\$bootstrap"; then
+        echo "\$bootstrap was put back" >&2
+      else
+        echo "Could not put \$bootstrap back; the original is \$bootstrap.peadm-restore" >&2
+      fi
+    }
+    trap put_bootstrap_back EXIT
     # So does a signal: SIGPIPE when the connection drops (Bolt runs commands
     # without a terminal, so there is no hang-up), or HUP, INT or TERM.
     trap 'exit 1' HUP INT TERM PIPE

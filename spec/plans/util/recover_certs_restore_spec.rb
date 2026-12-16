@@ -242,6 +242,8 @@ describe 'peadm::util::recover_certs_restore' do
       expect(File.exist?("#{bootstrap}.peadm-restore")).to be false
       expect(File.exist?("#{dir}/bootstrap.seen")).to be false
       expect(File.read("#{dir}/stderr")).to include("Could not back up #{bootstrap}")
+      # No trap is set yet, so nothing claims a copy to put back.
+      expect(File.read("#{dir}/stderr")).not_to include('Could not put')
     end
 
     it 'puts bootstrap.cfg back and fails when configure issues no host certificate' do
