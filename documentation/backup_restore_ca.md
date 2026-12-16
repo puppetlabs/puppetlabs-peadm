@@ -36,11 +36,24 @@ Restore will stop PE services, restore the CA, and then start the PE services. T
 
 You can restore onto the primary the backup came from, or onto a different (replacement) primary. When the CA is stored in the database, `puppet-backup` from PE 2025.12.2 and 2026.0.2 on can't issue a different primary's own certificate from the restored CA: it fails with "Cannot sign offline with the CA database's signer". The plan then finishes the restore itself, which takes a few minutes longer:
 
-1. It runs `puppet infrastructure configure` again with the database CA storage service commented out of `bootstrap.cfg`, so the primary's certificate is issued from the restored CA files. If that step fails, it tries to put `bootstrap.cfg` back, and the plan stops with `peadm/ca-recovery-failed` and the step's error. Then check for a `bootstrap.cfg.peadm-restore` file next to `bootstrap.cfg`: if it is there, the original was not put back, so move that file back over `bootstrap.cfg` before going any further. If the error says Bolt got no exit code, the step may still be running: wait until no `puppet-infrastructure` process is running on the primary before you check. With no exit code and no copy, and a `bootstrap.cfg` that doesn't load `database-storage-service`, the step finished, and the primary is not back on the database CA storage yet.
+1. It runs `puppet infrastructure configure` again with the database CA storage service commented out of `bootstrap.cfg`, so the primary's certificate is issued from the restored CA files. If that step fails, the plan stops with `peadm/ca-recovery-failed` and the step's error; see [If configuring again fails](#if-configuring-again-fails).
 2. It runs Puppet on the primary, which puts it back on the database CA storage, and waits for the PE services.
 3. It checks that the primary is back on the database CA storage, then runs `puppetserver ca storage --import`, so the CA database records the new certificate and the next certificate does not reuse its serial number.
 
 If the restore fails, the plan reports the failing step's error; for `puppet-backup` itself, that is `puppet-backup`'s own output. PE services may be left stopped. If step 2 or 3 fails, the CA has already been restored: don't run `peadm::restore_ca` again (it would repeat the recovery, and `puppet-backup` may refuse the backup). Fix the reported error, then run `puppet agent -t` on the primary, check that `bootstrap.cfg` loads `database-storage-service` (set the `ca_storage_backend` classification if not), and run `puppetserver ca storage --import`. The plan's error message lists these steps.
+
+#### If configuring again fails
+
+The step tries to put `bootstrap.cfg` back before it stops, and keeps the original as `bootstrap.cfg.peadm-restore` until it has.
+
+- **The error gives the step's exit code:** the step has stopped. If `bootstrap.cfg.peadm-restore` is there, the original was not put back: move that file back over `bootstrap.cfg` before going any further.
+- **The error says Bolt got no exit code** (for example, the connection dropped): the step's outcome is unknown, and it may still be running. Wait until `pgrep -f peadm-restore` prints nothing on the primary, then check `/etc/puppetlabs/puppetserver/`:
+
+| `bootstrap.cfg.peadm-restore` | `bootstrap.cfg` loads `database-storage-service` | What happened | Next step |
+|---|---|---|---|
+| There | either | The step stopped before putting the original back. | Move `bootstrap.cfg.peadm-restore` back over `bootstrap.cfg`. |
+| Not there | Yes | `bootstrap.cfg` is as before the step: the step didn't run, or failed and put it back. | Fix the reported problem before going on. |
+| Not there | No | The step finished: the primary has the restored CA, but isn't back on the database CA storage. | With `peadm::restore_ca`, finish as for a step 2 or 3 failure (below). |
 
 Until the plan has finished, don't sign certificates on that primary (including autosigning): until step 3 the CA database can give a new certificate the serial number of the primary's own certificate.
 

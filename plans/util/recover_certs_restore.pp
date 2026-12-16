@@ -114,24 +114,25 @@ plan peadm::util::recover_certs_restore(
     $certname = $target.peadm::certname()
     $exit_code = $recovery.value['exit_code']
     # The script removes its copy of bootstrap.cfg once it has put the
-    # original back or finished, so a copy left after it stopped is the
-    # original. While it runs, the copy is there by design.
+    # original back or finished, so once it has stopped, a copy left there is
+    # the original.
     $copy = '/etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore'
-    $not_put_back = 'If it is there, the original bootstrap.cfg was not put back: move that file back over bootstrap.cfg before going any further.'
     # No exit code (a failed or dropped connection, or the shell killed by a
-    # signal it doesn't trap): the script may still be running, or may even
-    # have finished, in which case there is no copy.
+    # signal it doesn't trap): the plan can't tell whether the script ran,
+    # is still running or finished, so it points at the documented checks.
     # lint:ignore:strict_indent
     $next_steps = $exit_code ? {
       undef   => @("STEPS"/L),
-        Bolt got no exit code for the step, so it may still be running on \
-        ${certname}, may have finished, or may not have started. Wait until no \
-        puppet-infrastructure process is running on ${certname}, then check for \
-        ${copy}. ${not_put_back} If it is not there and bootstrap.cfg does not \
-        load database-storage-service, the step finished: ${certname} has the \
-        restored CA but is not back on the database CA storage yet.
+        Bolt got no exit code for the step, so its outcome on ${certname} is \
+        unknown. Wait until `pgrep -f peadm-restore` prints nothing on \
+        ${certname}, then check ${copy} and bootstrap.cfg as described under \
+        "If configuring again fails" in documentation/backup_restore_ca.md.
         |- STEPS
-      default => "The step exited ${exit_code}. Check for ${copy} on ${certname}. ${not_put_back}",
+      default => @("STEPS"/L),
+        The step exited ${exit_code}. Check for ${copy} on ${certname}. If it \
+        is there, the original bootstrap.cfg was not put back: move that file \
+        back over bootstrap.cfg before going any further.
+        |- STEPS
     }
     $recovery_output = regsubst(peadm::result_output($recovery, 600), /\.\z/, '')
     fail_plan(@("MSG"/L), 'peadm/ca-recovery-failed', { 'exit_code' => $exit_code, 'target' => $certname })

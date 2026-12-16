@@ -75,7 +75,7 @@ describe 'peadm::util::recover_certs_restore' do
     SH
     File.write("#{bin}/puppet-infrastructure", <<~SH)
       #!/bin/sh
-      cp "#{bootstrap}" "#{dir}/bootstrap.seen"
+      /bin/cp "#{bootstrap}" "#{dir}/bootstrap.seen"
       #{"sleep #{sleep}" if sleep}
       #{"echo cert > '#{dir}/hostcert.pem'" if cert}
       #{"printf '%s' '#{configured_bootstrap}' > '#{bootstrap}'" if [0, 2].include?(rc)}
@@ -89,7 +89,8 @@ describe 'peadm::util::recover_certs_restore' do
     SH
     File.write("#{bin}/mv", "#!/bin/sh\nexit 1\n") if mv_fails
     # A copy that fails part-way, e.g. on a full disk.
-    File.write("#{bin}/cp", "#!/bin/sh\nprintf partial > \"$3\"\nexit 1\n") if cp_fails
+    # Writes to its last argument, the destination, whatever options come first.
+    File.write("#{bin}/cp", "#!/bin/sh\nfor last; do :; done\nprintf partial > \"$last\"\nexit 1\n") if cp_fails
     Dir.glob("#{bin}/*").each { |f| File.chmod(0o755, f) }
     local = script.gsub('/etc/puppetlabs/puppetserver/bootstrap.cfg', bootstrap).gsub('/opt/puppetlabs/bin/', "#{bin}/")
     env = { 'PATH' => "#{bin}:/usr/bin:/bin" }
@@ -180,20 +181,26 @@ describe 'peadm::util::recover_certs_restore' do
 
   # A dropped connection gives no output and no exit code: the plan can't
   # tell whether the script is still running, finished or never started.
-  it "reports Bolt's error, and that the step's outcome is unknown, when the connection drops" do
+  # A failed or dropped connection gives no output and no exit code: the plan
+  # can't tell whether the script ran, is still running or finished, so it
+  # points at the documented checks instead of guessing.
+  it "reports Bolt's error, and that the step's outcome is unknown, when there is no exit code" do
     result, = run_recovery(connection_error: 'Failed to connect to primary: connection refused.')
     expect(result.value.kind).to eq('peadm/ca-recovery-failed')
-    expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: Failed to connect to primary: connection refused. ' \
-                                           'Bolt got no exit code for the step, so it may still be running on primary, may have finished, or may not have started.')
-    # While the script may still run, its copy is expected; and after a
-    # success there is no copy but the primary isn't finished either.
     # One period between the reason and what follows, even when the reason ends in one.
     expect(result.value.msg).not_to include('..')
-    expect(result.value.msg).to include('Wait until no puppet-infrastructure process is running on primary, ' \
-                                        'then check for /etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore.')
-    expect(result.value.msg).to end_with('If it is not there and bootstrap.cfg does not load database-storage-service, the step finished: ' \
-                                         'primary has the restored CA but is not back on the database CA storage yet.')
+    expect(result.value.msg).to eq('Configuring primary again from the restored CA files failed: Failed to connect to primary: connection refused. ' \
+                                   'Bolt got no exit code for the step, so its outcome on primary is unknown. ' \
+                                   'Wait until `pgrep -f peadm-restore` prints nothing on primary, then check ' \
+                                   '/etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore and bootstrap.cfg as described under ' \
+                                   '"If configuring again fails" in documentation/backup_restore_ca.md.')
     expect(result.value.details).to include('exit_code' => nil, 'target' => 'primary')
+  end
+
+  # The message points at the doc's section by its heading.
+  it 'points at a section the documentation has' do
+    doc = File.read(File.expand_path('../../../documentation/backup_restore_ca.md', __dir__))
+    expect(doc).to include('#### If configuring again fails', 'pgrep -f peadm-restore')
   end
 
   context 'the recovery script' do
