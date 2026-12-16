@@ -118,15 +118,17 @@ plan peadm::util::recover_certs_restore(
     # the original.
     $copy = '/etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore'
     # No exit code (a failed or dropped connection, or the shell killed by a
-    # signal it doesn't trap): the plan can't tell whether the script ran,
-    # is still running or finished, so it points at the documented checks.
+    # signal it doesn't trap): the plan can't tell whether the script never
+    # started, is still running or stopped, so it points at the documented
+    # checks. The brackets stop pgrep matching the operator's own command.
     # lint:ignore:strict_indent
     $next_steps = $exit_code ? {
       undef   => @("STEPS"/L),
         Bolt got no exit code for the step, so its outcome on ${certname} is \
-        unknown. Wait until `pgrep -f peadm-restore` prints nothing on \
-        ${certname}, then check ${copy} and bootstrap.cfg as described under \
-        "If configuring again fails" in documentation/backup_restore_ca.md.
+        unknown. Wait until `pgrep -f '[p]eadm-restore|[p]uppet-infrastructure'` \
+        prints nothing on ${certname}, then check ${copy} and the host \
+        certificate as described under "If configuring again fails" in \
+        documentation/backup_restore_ca.md.
         |- STEPS
       default => @("STEPS"/L),
         The step exited ${exit_code}. Check for ${copy} on ${certname}. If it \

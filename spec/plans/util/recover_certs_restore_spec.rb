@@ -179,8 +179,6 @@ describe 'peadm::util::recover_certs_restore' do
     expect(result.value.details).to include('exit_code' => 1, 'target' => 'primary')
   end
 
-  # A dropped connection gives no output and no exit code: the plan can't
-  # tell whether the script is still running, finished or never started.
   # A failed or dropped connection gives no output and no exit code: the plan
   # can't tell whether the script ran, is still running or finished, so it
   # points at the documented checks instead of guessing.
@@ -191,8 +189,8 @@ describe 'peadm::util::recover_certs_restore' do
     expect(result.value.msg).not_to include('..')
     expect(result.value.msg).to eq('Configuring primary again from the restored CA files failed: Failed to connect to primary: connection refused. ' \
                                    'Bolt got no exit code for the step, so its outcome on primary is unknown. ' \
-                                   'Wait until `pgrep -f peadm-restore` prints nothing on primary, then check ' \
-                                   '/etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore and bootstrap.cfg as described under ' \
+                                   "Wait until `pgrep -f '[p]eadm-restore|[p]uppet-infrastructure'` prints nothing on primary, then check " \
+                                   '/etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore and the host certificate as described under ' \
                                    '"If configuring again fails" in documentation/backup_restore_ca.md.')
     expect(result.value.details).to include('exit_code' => nil, 'target' => 'primary')
   end
@@ -200,7 +198,7 @@ describe 'peadm::util::recover_certs_restore' do
   # The message points at the doc's section by its heading.
   it 'points at a section the documentation has' do
     doc = File.read(File.expand_path('../../../documentation/backup_restore_ca.md', __dir__))
-    expect(doc).to include('#### If configuring again fails', 'pgrep -f peadm-restore')
+    expect(doc).to include('#### If configuring again fails', "pgrep -f '[p]eadm-restore|[p]uppet-infrastructure'")
   end
 
   context 'the recovery script' do
