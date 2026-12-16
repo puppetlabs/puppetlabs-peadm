@@ -173,9 +173,12 @@ describe 'peadm::util::recover_certs_restore' do
     expect(result).not_to be_ok
     expect(result.value.kind).to eq('peadm/ca-recovery-failed')
     expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: puppet-infrastructure configure exited 1. The step exited 1.')
-    # The leftover copy is the sign, and putting it back is the next step.
-    expect(result.value.msg).to end_with('Check for /etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore on primary. ' \
-                                         'If it is there, the original bootstrap.cfg was not put back: move that file back over bootstrap.cfg before going any further.')
+    # The certificate may have been issued before the step failed, so the
+    # message points at the documented checks, not only at the copy.
+    expect(result.value.msg).to end_with('Before going any further, check /etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore ' \
+                                         'and the host certificate on primary as described under "If configuring again fails" in ' \
+                                         'documentation/backup_restore_ca.md: if that file is there, the original bootstrap.cfg was not ' \
+                                         'put back, so move it back over bootstrap.cfg.')
     expect(result.value.details).to include('exit_code' => 1, 'target' => 'primary')
   end
 

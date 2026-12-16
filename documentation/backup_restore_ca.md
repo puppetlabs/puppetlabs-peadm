@@ -42,21 +42,6 @@ You can restore onto the primary the backup came from, or onto a different (repl
 
 If the restore fails, the plan reports the failing step's error; for `puppet-backup` itself, that is `puppet-backup`'s own output. PE services may be left stopped. If step 2 or 3 fails, the CA has already been restored: don't run `peadm::restore_ca` again (it would repeat the recovery, and `puppet-backup` may refuse the backup). Fix the reported error, then run `puppet agent -t` on the primary, check that `bootstrap.cfg` loads `database-storage-service` (set the `ca_storage_backend` classification if not), and run `puppetserver ca storage --import`. The plan's error message lists these steps.
 
-#### If configuring again fails
-
-The step tries to put `bootstrap.cfg` back before it stops, and keeps the original as `bootstrap.cfg.peadm-restore` until it has.
-
-- **The error gives the step's exit code:** the step has stopped. If `bootstrap.cfg.peadm-restore` is there, the original was not put back: move that file back over `bootstrap.cfg` before going any further.
-- **The error says Bolt got no exit code** (for example, the connection dropped): the step's outcome is unknown, and it may still be running. Wait until `pgrep -f '[p]eadm-restore|[p]uppet-infrastructure'` prints nothing on the primary (the brackets stop it matching the command you type), then check the primary:
-
-| `/etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore` | Host certificate (`puppet config print hostcert`) | What happened | Next step |
-|---|---|---|---|
-| There | either | The step stopped before putting the original `bootstrap.cfg` back. | Move `bootstrap.cfg.peadm-restore` back over `bootstrap.cfg`, then check the host certificate as in the next rows. |
-| Not there | Missing or empty | The step didn't issue the primary's certificate. `bootstrap.cfg` is as it was before the step. | Once Bolt can reach the primary again, run the restore again. If the step fails again, the error then gives its exit code and its own output. |
-| Not there | There | The step issued the primary's certificate from the restored CA, but the CA database doesn't record it yet. | Finish the CA restore as below. |
-
-To finish the CA restore by hand, run `puppet agent -t` on the primary, check that `bootstrap.cfg` loads `database-storage-service` (set the `ca_storage_backend` classification if not), and run `puppetserver ca storage --import`. With `peadm::restore_ca`, that completes the restore; don't run `peadm::restore_ca` again. With `peadm::restore`, the CA is then restored, but the rest of that restore (code, config and databases) did not run.
-
 Until the plan has finished, don't sign certificates on that primary (including autosigning): until step 3 the CA database can give a new certificate the serial number of the primary's own certificate.
 
 Optionally, "recovery_directory" can be specified to change the temporary location where the backup file will be unzipped.
@@ -64,3 +49,18 @@ Optionally, "recovery_directory" can be specified to change the temporary locati
 ```bash
 bolt plan run peadm::restore_ca target=primary2.example.com file_path=/root/ca_backup.tgz recovery_directory=/custompath
 ```
+
+#### If configuring again fails
+
+The step tries to put `bootstrap.cfg` back before it stops, and keeps the original as `bootstrap.cfg.peadm-restore` until it has.
+
+- **The error gives the step's exit code:** the step has stopped. Check the primary as in the table below.
+- **The error says Bolt got no exit code** (for example, the connection dropped): the step's outcome is unknown, and it may still be running. Wait until `pgrep -f '[p]eadm-restore|[p]uppet-infrastructure'` prints nothing on the primary (the brackets stop it matching the command you type), then check the primary as in the table below.
+
+| `/etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore` | Host certificate (`puppet config print hostcert`, as root) | What happened | Next step |
+|---|---|---|---|
+| There | either | The step stopped before putting the original `bootstrap.cfg` back. | Move `bootstrap.cfg.peadm-restore` back over `bootstrap.cfg`, then check the host certificate as in the next rows. |
+| Not there | Missing or empty | The step didn't issue the primary's certificate. `bootstrap.cfg` is as it was before the step. | Fix the reported problem (with no exit code, wait until Bolt can reach the primary again), then run the restore again. |
+| Not there | There | The step issued the primary's certificate from the restored CA, but the CA database doesn't record it yet. | Finish the CA restore as below. |
+
+To finish the CA restore by hand, run `puppet agent -t` on the primary, check that `bootstrap.cfg` loads `database-storage-service` (set the `ca_storage_backend` classification if not), and run `puppetserver ca storage --import`. With `peadm::restore_ca`, that completes the restore; don't run `peadm::restore_ca` again. With `peadm::restore`, the CA is then restored, but the rest of that restore (code, config and databases) did not run.

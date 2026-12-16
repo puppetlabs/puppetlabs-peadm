@@ -131,9 +131,11 @@ plan peadm::util::recover_certs_restore(
         documentation/backup_restore_ca.md.
         |- STEPS
       default => @("STEPS"/L),
-        The step exited ${exit_code}. Check for ${copy} on ${certname}. If it \
-        is there, the original bootstrap.cfg was not put back: move that file \
-        back over bootstrap.cfg before going any further.
+        The step exited ${exit_code}. Before going any further, check ${copy} \
+        and the host certificate on ${certname} as described under "If \
+        configuring again fails" in documentation/backup_restore_ca.md: if \
+        that file is there, the original bootstrap.cfg was not put back, so \
+        move it back over bootstrap.cfg.
         |- STEPS
     }
     $recovery_output = regsubst(peadm::result_output($recovery, 600), /\.\z/, '')
