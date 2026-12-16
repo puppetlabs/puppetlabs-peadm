@@ -60,7 +60,7 @@ The step tries to put `bootstrap.cfg` back before it stops, and keeps the origin
 | `/etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore` | Host certificate (`puppet config print hostcert`, as root) | What happened | Next step |
 |---|---|---|---|
 | There | either | The step stopped before putting the original `bootstrap.cfg` back. | Move `bootstrap.cfg.peadm-restore` back over `bootstrap.cfg`, then check the host certificate as in the next rows. |
-| Not there | Missing or empty | The step didn't issue the primary's certificate. `bootstrap.cfg` is as it was before the step. | Fix the reported problem (with no exit code, wait until Bolt can reach the primary again). Then run `peadm::restore_ca` again. Don't run `peadm::restore` again as it is: it would first restore the pe-ca database again, which can fail once the restored CA is on disk. |
+| Not there | Missing or empty | The step didn't issue the primary's certificate. `bootstrap.cfg` is as it was before the step. | Fix the reported problem (with no exit code, wait until Bolt can reach the primary again). With `peadm::restore_ca`, then run it again. With `peadm::restore`, don't run it again as it is: it would first restore the pe-ca database again, which can fail once the restored CA is on disk. The rest of that restore (code, config, secrets and the remaining databases) didn't run either. |
 | Not there | There | The step issued the primary's certificate from the restored CA, but the CA database doesn't record it yet. | Finish the CA restore by hand, as below. |
 
 #### Finishing the CA restore by hand
