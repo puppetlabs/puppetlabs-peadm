@@ -371,8 +371,8 @@ describe 'peadm::restore' do
           expect(call_log[recovery]).to include('# peadm-restore:', 'database-storage-service', '/etc/puppetlabs/puppetserver/bootstrap.cfg')
           expect(call_log[recovery]).to include('/opt/puppetlabs/bin/puppet agent --enable')
           expect(call_log[recovery]).to include("grep -q '^# peadm-restore: '", 'puppet config print hostcert')
-          # Every failure exit puts bootstrap.cfg back; only success clears it.
-          expect(call_log[recovery]).to include("trap 'mv -f \"$bootstrap.peadm-restore\" \"$bootstrap\"", 'trap - EXIT')
+          # Every failure exit tries to put bootstrap.cfg back; only success clears it.
+          expect(call_log[recovery]).to include('trap put_bootstrap_back EXIT', 'mv -f "$bootstrap.peadm-restore" "$bootstrap"', 'trap - EXIT')
           expect(call_log[recovery]).to include('--pe-environment "$(/opt/puppetlabs/bin/puppet config print environment)"')
           expect(recovery).to be > call_log.index(certs_restore_command)
           expect(recovery).to be < call_log.index('/opt/puppetlabs/bin/puppetserver ca storage --import')
@@ -386,8 +386,8 @@ describe 'peadm::restore' do
         result = run_plan('peadm::restore', migration_params)
 
         expect(result).not_to be_ok
-        # Not caught: Bolt's run failure, with the configure output, ends the plan.
-        expect(result.value.kind).to eq('bolt/run-failure')
+        expect(result.value.kind).to eq('peadm/ca-recovery-failed')
+        expect(result.value.msg).to include('Error: configure failed')
         expect(call_log.count { |c| c.include?(recovery_marker) }).to eq(1)
         expect(call_log).not_to include('/opt/puppetlabs/bin/puppetserver ca storage --import')
       end
