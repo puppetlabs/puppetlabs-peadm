@@ -141,7 +141,7 @@ describe 'peadm::restore_ca' do
         expect(call_log[recovery]).to include('# peadm-restore:', 'database-storage-service', '/etc/puppetlabs/puppetserver/bootstrap.cfg')
         expect(call_log[recovery]).to include('/opt/puppetlabs/bin/puppet agent --enable')
         # Every failure exit puts bootstrap.cfg back; only success clears it.
-        expect(call_log[recovery]).to include("trap 'mv -f \"$bootstrap.peadm-restore\" \"$bootstrap\"", 'trap - EXIT')
+        expect(call_log[recovery]).to include("trap 'if mv -f \"$bootstrap.peadm-restore\" \"$bootstrap\"", 'trap - EXIT')
         expect(recovery).to be > call_log.index(certs_restore_command)
         expect(call_log.count(:runonce)).to eq(1)
         expect(call_log.count(ca_import)).to eq(1)

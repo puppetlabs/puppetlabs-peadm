@@ -18,9 +18,9 @@
 # agent disabled when it fails, so enable it first. If any step of the script
 # fails, it tries to put bootstrap.cfg back as it was when the recovery started,
 # and says on stderr if it couldn't (the original is then left as
-# bootstrap.cfg.peadm-restore). It loaded the database service then (otherwise
-# the script stops before changing it), so a re-run still detects the
-# database CA.
+# bootstrap.cfg.peadm-restore). The original loaded the database service
+# (otherwise the script stops before changing it), so once it is back a re-run
+# still detects the database CA.
 #
 # That configure run writes bootstrap.cfg from this primary's settings, which
 # can put it on the filesystem backend, and the CA database doesn't know about
@@ -79,7 +79,7 @@ plan peadm::util::recover_certs_restore(
     }
     # Any failure from here on tries to put bootstrap.cfg back as it was, and
     # says so if it couldn't.
-    trap 'mv -f "\$bootstrap.peadm-restore" "\$bootstrap" && echo "\$bootstrap was put back" >&2 || echo "Could not put \$bootstrap back; the original is \$bootstrap.peadm-restore" >&2' EXIT
+    trap 'if mv -f "\$bootstrap.peadm-restore" "\$bootstrap"; then echo "\$bootstrap was put back" >&2; else echo "Could not put \$bootstrap back; the original is \$bootstrap.peadm-restore" >&2; fi' EXIT
     # So does a signal: SIGPIPE when the connection drops (Bolt runs commands
     # without a terminal, so there is no hang-up), or HUP, INT or TERM.
     trap 'exit 1' HUP INT TERM PIPE
@@ -113,23 +113,30 @@ plan peadm::util::recover_certs_restore(
   unless $recovery.ok {
     $certname = $target.peadm::certname()
     $exit_code = $recovery.value['exit_code']
-    # No exit code (a failed or dropped connection, or the shell killed by a
-    # signal it doesn't trap): the script may still be running, may have
-    # finished, or may not have started.
-    $outcome = $exit_code ? {
-      undef   => "Bolt got no exit code for the step, so it may still be running on ${certname}, may have finished, or may not have started.",
-      default => "The step exited ${exit_code}.",
-    }
     # The script removes its copy of bootstrap.cfg once it has put the
-    # original back or finished, so a copy still there is the original.
-    $recovery_output = regsubst(peadm::result_output($recovery, 600), /\.\z/, '')
+    # original back or finished, so a copy left after it stopped is the
+    # original. While it runs, the copy is there by design.
+    $copy = '/etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore'
+    $not_put_back = 'If it is there, the original bootstrap.cfg was not put back: move that file back over bootstrap.cfg before going any further.'
+    # No exit code (a failed or dropped connection, or the shell killed by a
+    # signal it doesn't trap): the script may still be running, or may even
+    # have finished, in which case there is no copy.
     # lint:ignore:strict_indent
+    $next_steps = $exit_code ? {
+      undef   => @("STEPS"/L),
+        Bolt got no exit code for the step, so it may still be running on \
+        ${certname}, may have finished, or may not have started. Wait until no \
+        puppet-infrastructure process is running on ${certname}, then check for \
+        ${copy}. ${not_put_back} If it is not there and bootstrap.cfg does not \
+        load database-storage-service, the step finished: ${certname} has the \
+        restored CA but is not back on the database CA storage yet.
+        |- STEPS
+      default => "The step exited ${exit_code}. Check for ${copy} on ${certname}. ${not_put_back}",
+    }
+    $recovery_output = regsubst(peadm::result_output($recovery, 600), /\.\z/, '')
     fail_plan(@("MSG"/L), 'peadm/ca-recovery-failed', { 'exit_code' => $exit_code, 'target' => $certname })
       Configuring ${certname} again from the restored CA files failed: \
-      ${recovery_output}. ${outcome} Before going on, check for \
-      /etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore on ${certname}. \
-      If it is there, the original bootstrap.cfg was not put back: move that \
-      file back over bootstrap.cfg before restoring again.
+      ${recovery_output}. ${next_steps}
       |- MSG
     # lint:endignore
   }

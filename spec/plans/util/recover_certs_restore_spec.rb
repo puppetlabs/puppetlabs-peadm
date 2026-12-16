@@ -173,18 +173,26 @@ describe 'peadm::util::recover_certs_restore' do
     expect(result.value.kind).to eq('peadm/ca-recovery-failed')
     expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: puppet-infrastructure configure exited 1. The step exited 1.')
     # The leftover copy is the sign, and putting it back is the next step.
-    expect(result.value.msg).to end_with('Before going on, check for /etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore on primary. ' \
-                                         'If it is there, the original bootstrap.cfg was not put back: move that file back over bootstrap.cfg before restoring again.')
+    expect(result.value.msg).to end_with('Check for /etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore on primary. ' \
+                                         'If it is there, the original bootstrap.cfg was not put back: move that file back over bootstrap.cfg before going any further.')
     expect(result.value.details).to include('exit_code' => 1, 'target' => 'primary')
   end
 
   # A dropped connection gives no output and no exit code: the plan can't
   # tell whether the script is still running, finished or never started.
   it "reports Bolt's error, and that the step's outcome is unknown, when the connection drops" do
-    result, = run_recovery(connection_error: 'Failed to connect to primary: connection refused')
+    result, = run_recovery(connection_error: 'Failed to connect to primary: connection refused.')
     expect(result.value.kind).to eq('peadm/ca-recovery-failed')
     expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: Failed to connect to primary: connection refused. ' \
                                            'Bolt got no exit code for the step, so it may still be running on primary, may have finished, or may not have started.')
+    # While the script may still run, its copy is expected; and after a
+    # success there is no copy but the primary isn't finished either.
+    # One period between the reason and what follows, even when the reason ends in one.
+    expect(result.value.msg).not_to include('..')
+    expect(result.value.msg).to include('Wait until no puppet-infrastructure process is running on primary, ' \
+                                        'then check for /etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore.')
+    expect(result.value.msg).to end_with('If it is not there and bootstrap.cfg does not load database-storage-service, the step finished: ' \
+                                         'primary has the restored CA but is not back on the database CA storage yet.')
     expect(result.value.details).to include('exit_code' => nil, 'target' => 'primary')
   end
 
@@ -211,9 +219,12 @@ describe 'peadm::util::recover_certs_restore' do
     it 'says bootstrap.cfg was put back only when it was' do
       expect(run_script(script, rc: 1)).to eq(1)
       expect(File.read("#{dir}/stderr")).to include("#{bootstrap} was put back")
+      expect(File.read("#{dir}/stderr")).not_to include('Could not put')
       expect(run_script(script, rc: 1, mv_fails: true)).to eq(1)
       expect(File.read("#{dir}/stderr")).to include("Could not put #{bootstrap} back; the original is #{bootstrap}.peadm-restore")
       expect(File.read("#{dir}/stderr")).not_to include('was put back')
+      # The copy the message points the operator at is the original.
+      expect(File.read("#{bootstrap}.peadm-restore")).to eq(original_bootstrap)
     end
 
     # A partial copy must not be left behind: it would look like the original.
