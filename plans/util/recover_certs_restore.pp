@@ -16,9 +16,11 @@
 # storage service commented out of bootstrap.cfg: the host certificate is then
 # signed from the restored CA files, as before 2.8.9. puppet-backup leaves the
 # agent disabled when it fails, so enable it first. If any step of the script
-# fails, bootstrap.cfg is put back as it was when the recovery started. It
-# loaded the database service then (otherwise the script stops before changing
-# it), so a re-run still detects the database CA.
+# fails, it tries to put bootstrap.cfg back as it was when the recovery started,
+# and says on stderr if it couldn't (the original is then left as
+# bootstrap.cfg.peadm-restore). It loaded the database service then (otherwise
+# the script stops before changing it), so a re-run still detects the
+# database CA.
 #
 # That configure run writes bootstrap.cfg from this primary's settings, which
 # can put it on the filesystem backend, and the CA database doesn't know about
@@ -69,8 +71,14 @@ plan peadm::util::recover_certs_restore(
     set -eu
     bootstrap=/etc/puppetlabs/puppetserver/bootstrap.cfg
     /opt/puppetlabs/bin/puppet agent --enable
-    cp -p "\$bootstrap" "\$bootstrap.peadm-restore"
-    # Any failure from here on puts bootstrap.cfg back as it was.
+    # A copy that failed part-way would look like the original later on.
+    cp -p "\$bootstrap" "\$bootstrap.peadm-restore" || {
+      rm -f "\$bootstrap.peadm-restore"
+      echo "Could not back up \$bootstrap" >&2
+      exit 1
+    }
+    # Any failure from here on tries to put bootstrap.cfg back as it was, and
+    # says so if it couldn't.
     trap 'mv -f "\$bootstrap.peadm-restore" "\$bootstrap" && echo "\$bootstrap was put back" >&2 || echo "Could not put \$bootstrap back; the original is \$bootstrap.peadm-restore" >&2' EXIT
     # So does a signal: SIGPIPE when the connection drops (Bolt runs commands
     # without a terminal, so there is no hang-up), or HUP, INT or TERM.
@@ -105,21 +113,23 @@ plan peadm::util::recover_certs_restore(
   unless $recovery.ok {
     $certname = $target.peadm::certname()
     $exit_code = $recovery.value['exit_code']
-    # A dropped connection or a timeout gives no exit code: the script may
-    # still be running, may have finished, or may not have started.
+    # No exit code (a failed or dropped connection, or the shell killed by a
+    # signal it doesn't trap): the script may still be running, may have
+    # finished, or may not have started.
     $outcome = $exit_code ? {
-      undef   => "Bolt lost track of the step, so it may still be running on ${certname}, may have finished, or may not have started.",
+      undef   => "Bolt got no exit code for the step, so it may still be running on ${certname}, may have finished, or may not have started.",
       default => "The step exited ${exit_code}.",
     }
+    # The script removes its copy of bootstrap.cfg once it has put the
+    # original back or finished, so a copy still there is the original.
+    $recovery_output = regsubst(peadm::result_output($recovery, 600), /\.\z/, '')
     # lint:ignore:strict_indent
     fail_plan(@("MSG"/L), 'peadm/ca-recovery-failed', { 'exit_code' => $exit_code, 'target' => $certname })
       Configuring ${certname} again from the restored CA files failed: \
-      ${peadm::result_output($recovery, 600)} ${outcome} Before going on, check \
-      /etc/puppetlabs/puppetserver/bootstrap.cfg on ${certname}: the step \
-      comments its database-storage-service line out ("# peadm-restore:") and \
-      keeps the original as bootstrap.cfg.peadm-restore until it finishes or \
-      puts the original back. If either is still there, the original was not \
-      put back.
+      ${recovery_output}. ${outcome} Before going on, check for \
+      /etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore on ${certname}. \
+      If it is there, the original bootstrap.cfg was not put back: move that \
+      file back over bootstrap.cfg before restoring again.
       |- MSG
     # lint:endignore
   }

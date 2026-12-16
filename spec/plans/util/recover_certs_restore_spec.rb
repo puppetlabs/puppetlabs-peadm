@@ -61,7 +61,7 @@ describe 'peadm::util::recover_certs_restore' do
   # after issuing a host certificate (unless cert: false) and, on success,
   # rewriting bootstrap.cfg. With sleep:, it waits that long first and the
   # script is sent `signal`.
-  def run_script(script, rc: 2, cert: true, sleep: nil, signal: nil, bootstrap_content: original_bootstrap, mv_fails: false)
+  def run_script(script, rc: 2, cert: true, sleep: nil, signal: nil, bootstrap_content: original_bootstrap, mv_fails: false, cp_fails: false)
     File.write(bootstrap, bootstrap_content)
     bin = "#{dir}/bin"
     FileUtils.mkdir_p(bin)
@@ -88,6 +88,8 @@ describe 'peadm::util::recover_certs_restore' do
       exec /usr/bin/sed "$@"
     SH
     File.write("#{bin}/mv", "#!/bin/sh\nexit 1\n") if mv_fails
+    # A copy that fails part-way, e.g. on a full disk.
+    File.write("#{bin}/cp", "#!/bin/sh\nprintf partial > \"$3\"\nexit 1\n") if cp_fails
     Dir.glob("#{bin}/*").each { |f| File.chmod(0o755, f) }
     local = script.gsub('/etc/puppetlabs/puppetserver/bootstrap.cfg', bootstrap).gsub('/opt/puppetlabs/bin/', "#{bin}/")
     env = { 'PATH' => "#{bin}:/usr/bin:/bin" }
@@ -169,8 +171,10 @@ describe 'peadm::util::recover_certs_restore' do
     expect(script).not_to be_nil
     expect(result).not_to be_ok
     expect(result.value.kind).to eq('peadm/ca-recovery-failed')
-    expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: puppet-infrastructure configure exited 1 The step exited 1.')
-    expect(result.value.msg).to include('/etc/puppetlabs/puppetserver/bootstrap.cfg on primary', '# peadm-restore:', 'bootstrap.cfg.peadm-restore')
+    expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: puppet-infrastructure configure exited 1. The step exited 1.')
+    # The leftover copy is the sign, and putting it back is the next step.
+    expect(result.value.msg).to end_with('Before going on, check for /etc/puppetlabs/puppetserver/bootstrap.cfg.peadm-restore on primary. ' \
+                                         'If it is there, the original bootstrap.cfg was not put back: move that file back over bootstrap.cfg before restoring again.')
     expect(result.value.details).to include('exit_code' => 1, 'target' => 'primary')
   end
 
@@ -179,8 +183,8 @@ describe 'peadm::util::recover_certs_restore' do
   it "reports Bolt's error, and that the step's outcome is unknown, when the connection drops" do
     result, = run_recovery(connection_error: 'Failed to connect to primary: connection refused')
     expect(result.value.kind).to eq('peadm/ca-recovery-failed')
-    expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: Failed to connect to primary: connection refused ' \
-                                           'Bolt lost track of the step, so it may still be running on primary, may have finished, or may not have started.')
+    expect(result.value.msg).to start_with('Configuring primary again from the restored CA files failed: Failed to connect to primary: connection refused. ' \
+                                           'Bolt got no exit code for the step, so it may still be running on primary, may have finished, or may not have started.')
     expect(result.value.details).to include('exit_code' => nil, 'target' => 'primary')
   end
 
@@ -210,6 +214,15 @@ describe 'peadm::util::recover_certs_restore' do
       expect(run_script(script, rc: 1, mv_fails: true)).to eq(1)
       expect(File.read("#{dir}/stderr")).to include("Could not put #{bootstrap} back; the original is #{bootstrap}.peadm-restore")
       expect(File.read("#{dir}/stderr")).not_to include('was put back')
+    end
+
+    # A partial copy must not be left behind: it would look like the original.
+    it 'removes a failed copy, and changes nothing, when it cannot back up bootstrap.cfg' do
+      expect(run_script(script, cp_fails: true)).to eq(1)
+      expect(File.read(bootstrap)).to eq(original_bootstrap)
+      expect(File.exist?("#{bootstrap}.peadm-restore")).to be false
+      expect(File.exist?("#{dir}/bootstrap.seen")).to be false
+      expect(File.read("#{dir}/stderr")).to include("Could not back up #{bootstrap}")
     end
 
     it 'puts bootstrap.cfg back and fails when configure issues no host certificate' do
