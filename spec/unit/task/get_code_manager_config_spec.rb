@@ -1932,7 +1932,7 @@ describe GetCodeManagerConfig do
 
         expect_error(["are not ones to copy: the private key file #{dir}/missing.rsa named by #{code_management}::git_repositories[0] private-key: " \
                       "No such file or directory; the private key file named by #{code_management}::git_repositories[1] private-key, which is not an " \
-                      "absolute path with no '..' segment or control character (its value is not printed); the private key file #{directory} named by " \
+                      "absolute path with no '..' segment or control character, that does not end in '/' (its value is not printed); the private key file #{directory} named by " \
                       "#{code_management}::git_private_key: it is not a regular file."], 'peadm/invalid-key-file')
       end
 
@@ -1948,7 +1948,7 @@ describe GetCodeManagerConfig do
           stub_catalog(cmg: { 'git_repositories' => [{ 'remote' => 'r', 'private-key' => value }] })
 
           msg = expect_error(["the private key file named by #{code_management}::git_repositories[0] private-key, which is not an absolute path " \
-                              "with no '..' segment or control character (its value is not printed)."], 'peadm/invalid-key-file')
+                              "with no '..' segment or control character, that does not end in '/' (its value is not printed)."], 'peadm/invalid-key-file')
           expect(msg).not_to include('SECRET')
         end
       end
@@ -2230,6 +2230,273 @@ describe GetCodeManagerConfig do
 
         msg = expect_error(['Unexpected error reading the Code Manager settings from the files the settings name: ArgumentError at '], 'peadm/invalid-key-file')
         expect(msg).not_to include('SECRET')
+      end
+    end
+
+    # PE-48752: peadm::add_replica copies the files to a new replica.
+    # Each kind of file that a setting can name has a label in the output of
+    # files_only, which peadm::util::copy_code_manager_files checks for.
+    # JSON can carry a string that is not valid UTF-8 (a lone surrogate escape);
+    # it is not a safe path, and checking it must not fail the task.
+    it 'does not raise on a path that is not valid UTF-8' do
+      expect(described_class.new.send(:safe_path?, "/keys/a\xFF.rsa")).to be(false)
+    end
+
+    it 'has a label for every kind of file' do
+      kinds = (described_class::FILE_SETTINGS.values + described_class::FILE_KEYS.values + [:key]).uniq
+
+      expect(described_class::FILE_LABELS.keys).to match_array(kinds)
+    end
+
+    describe 'with files_only: true' do
+      let(:task) { described_class.new('files_only' => true) }
+      let(:group_key) { carried['r10k_private_key'] }
+      let(:group_key_where) { "#{profile_name}::r10k_private_key in the PE Master node group 'PE Master' (no id)" }
+      let(:about) { "#{catalog_path}, cached 2026-12-04T05:30:00Z (10 minutes ago), compiled in the environment 'production'" }
+      let(:copy_yourself) { 'from primary.example.com to the new replica yourself, to the same path, owned by pe-puppet with mode 0600' }
+      let(:repositories) do
+        [
+          { 'remote' => 'git@a.example.com:a.git', 'private-key' => '/keys/a.rsa' },
+          { 'remote' => 'https://b.example.com/b.git', 'oauth-token' => '/tokens/b' },
+        ]
+      end
+
+      def unavailable_note(why)
+        "The catalog that this node's agent cached, #{catalog_path}, #{why}, so the Code Manager settings that it used were not read, and of " \
+          "the files that they name only the PE Master node group's r10k_private_key, if it has one, is copied to the new replica. Copy any " \
+          'other private key or OAuth token file that Code Manager settings on primary.example.com name (such as git_private_key) ' \
+          "#{copy_yourself}."
+      end
+
+      before(:each) { stub_groups(pe_master(classes: profile(carried))) }
+
+      it "returns the PE Master group's deploy key and the files that the catalog's settings name, each once, and only those" do
+        # git_private_key is the group's r10k_private_key, which the profile
+        # passes down.
+        stub_catalog(cm: { 'sources' => sources, 'private_key' => '/keys/a.rsa' },
+                     cmg: { 'git_private_key' => group_key, 'git_oauth_token' => '/tokens/global', 'git_repositories' => repositories })
+
+        expect(result).to eq(
+          'files' => {
+            '/keys/a.rsa' => 'private key file',
+            '/tokens/global' => 'OAuth token file',
+            '/tokens/b' => 'OAuth token file',
+            group_key => 'private key file',
+          },
+          'not_copied' => [],
+          'catalog' => about,
+        )
+      end
+
+      # The setting is not carried by peadm::migrate, but the primary's Code
+      # Manager uses the files it names.
+      it 'returns the files that a setting holding a secret names' do
+        stub_catalog(cmg: { 'git_repositories' => [{ 'remote' => 'https://git.example.com/a.git', 'password' => 'SECRET', 'private-key' => '/keys/secret.rsa' }] })
+
+        output = result
+        expect(output['files']).to eq('/keys/secret.rsa' => 'private key file', group_key => 'private key file')
+        expect(output.to_json).not_to include('SECRET"')
+      end
+
+      it 'checks each file, and lists one that is not to be copied, with why, instead of failing' do
+        stub_groups(pe_master)
+        stub_catalog(cmg: { 'git_private_key' => '/keys/global.rsa', 'git_oauth_token' => 'not/a/path', 'git_repositories' => repositories })
+        allow(task).to receive(:check_file).with('/keys/global.rsa', :key).and_return(problem: 'it is empty')
+
+        output, status = run_task
+        expect(status).to be_nil
+        parsed = JSON.parse(output.first)
+        expect(parsed['files']).to eq('/keys/a.rsa' => 'private key file', '/tokens/b' => 'OAuth token file')
+        expect(parsed['not_copied']).to eq([
+                                             "the private key file /keys/global.rsa named by #{code_management}::git_private_key: it is empty",
+                                             "the OAuth token file named by #{code_management}::git_oauth_token, which is not an absolute path with no '..' " \
+                                             "segment or control character, that does not end in '/' (its value is not printed)",
+                                           ])
+        expect(output.first).not_to include('not/a/path')
+      end
+
+      it "lists the PE Master group's deploy key when it is not to be copied" do
+        stub_catalog
+        allow(task).to receive(:check_file).with(group_key, :key).and_return(problem: 'pe-puppet, which Code Manager runs as, cannot read it')
+
+        output = result
+        expect(output['files']).to eq({})
+        expect(output['not_copied']).to eq(["the private key file #{group_key} named by #{group_key_where}: pe-puppet, which Code Manager runs as, cannot read it"])
+      end
+
+      it 'notes a file that any user can read, which is copied all the same' do
+        stub_catalog
+        allow(task).to receive(:check_file).with(group_key, :key).and_return(note: 'can be read by any user')
+
+        output = result
+        expect(output['files']).to eq(group_key => 'private key file')
+        expect(output['warnings']).to eq([
+                                           "The private key file #{group_key} named by #{group_key_where} on primary.example.com can be read by any user. " \
+                                           'It is copied all the same, to a regular file with mode 0600 at the same path on the new replica, owned by pe-puppet.',
+                                         ])
+      end
+
+      it 'returns no files when no setting names one' do
+        stub_groups(pe_master)
+        stub_catalog
+
+        expect(result).to eq('files' => {}, 'not_copied' => [], 'catalog' => about)
+      end
+
+      it "does not check the SSH host keys file or Puppet Server's conf.d, which the copy does not carry" do
+        stub_catalog
+        expect(task).not_to receive(:read_known_hosts)
+        expect(task).not_to receive(:confd_files)
+
+        expect(result).not_to have_key('known_hosts_file')
+      end
+
+      # The copy needs only the files, and Bolt prints a task's raw output with
+      # --stream, so the settings (r10k_remote can hold a credential) are left out.
+      it 'does not return the settings' do
+        stub_catalog
+
+        output, = run_task
+        expect(JSON.parse(output.first).keys).to contain_exactly('files', 'not_copied', 'catalog')
+        expect(output.first).not_to include(carried['r10k_remote'])
+      end
+
+      it 'fails when catalog is set too' do
+        task = described_class.new('files_only' => true, 'catalog' => true)
+        output = []
+        allow(STDOUT).to receive(:puts) { |s| output << s }
+        expect { task.execute! }.to raise_error(SystemExit)
+        expect(JSON.parse(output.first)['_error']).to eq('msg' => 'Set catalog or files_only, not both.', 'kind' => 'peadm/invalid-parameters')
+      end
+
+      # The same path as a key for one setting and a token for another: it is
+      # copied only if it passes both checks, and the note that it is copied
+      # all the same is not given.
+      it 'does not copy a file that one setting names and that fails the check for another' do
+        stub_catalog(cmg: { 'git_private_key' => '/keys/both', 'git_oauth_token' => '/keys/both' })
+        allow(task).to receive(:check_file).with('/keys/both', :key).and_return(note: 'can be read by any user')
+        allow(task).to receive(:check_file).with('/keys/both', :token).and_return(problem: 'any user can read it')
+
+        output = result
+        expect(output['files']).to eq(group_key => 'private key file')
+        expect(output['not_copied']).to eq(["the OAuth token file /keys/both named by #{code_management}::git_oauth_token: any user can read it"])
+        expect(output).not_to have_key('warnings')
+      end
+
+      # The check order must not matter: the group's deploy key is named last, as a key, and a
+      # setting that names it as a token is checked before.
+      it 'does not copy a file that fails the check for the token that a setting names, though it passes the one for the key' do
+        stub_catalog(cmg: { 'git_oauth_token' => group_key })
+        allow(task).to receive(:check_file).with(group_key, :token).and_return(problem: 'any user can read it')
+        allow(task).to receive(:check_file).with(group_key, :key).and_return(note: nil)
+
+        output = result
+        expect(output['files']).to eq({})
+        expect(output['not_copied']).to eq(["the OAuth token file #{group_key} named by #{code_management}::git_oauth_token: any user can read it"])
+      end
+
+      # The replica is already provisioned: the group's deploy key, which needs
+      # no catalog, is still copied.
+      it "notes an unexpected error while it reads the catalog, without its message, and returns the PE Master group's deploy key" do
+        stub_catalog(cmg: { 'git_oauth_token' => '/tokens/global' })
+        allow(task).to receive(:from_catalog).and_raise(NoMethodError, 'SECRET')
+
+        output, status = run_task
+        expect(status).to be_nil
+        parsed = JSON.parse(output.first)
+        expect(parsed['files']).to eq(group_key => 'private key file')
+        expect(parsed['catalog']).to be_nil
+        expect(parsed['warnings'].size).to eq(1)
+        start = "The catalog that this node's agent cached, #{catalog_path}, could not be used ("
+        expect(parsed['warnings'][0]).to match(%r{\A#{Regexp.escape(start)}NoMethodError at [^)]*\), so the Code Manager settings})
+        expect(output.first).not_to include('SECRET')
+      end
+
+      describe 'without a cached catalog that it can use' do
+        it "says so, and returns the PE Master group's deploy key only, when no catalog is cached for this node" do
+          allow(File).to receive(:read).with(catalog_path).and_raise(Errno::ENOENT, catalog_path)
+
+          expect(result).to eq(
+            'files' => { group_key => 'private key file' },
+            'not_copied' => [],
+            'catalog' => nil,
+            'warnings' => [unavailable_note('does not exist')],
+          )
+        end
+
+        it 'says so, and does not fail, when the cached catalog is not one it can use' do
+          stub_catalog(name: 'other.example.com', cmg: { 'git_private_key' => '/keys/global.rsa' })
+
+          output = result
+          expect(output['files']).to eq(group_key => 'private key file')
+          expect(output['warnings']).to eq([unavailable_note('is not for primary.example.com')])
+        end
+
+        # The replica is already provisioned: the copy goes on with what it has.
+        it 'says so, naming the error, and does not fail, when the cached catalog cannot be read' do
+          allow(File).to receive(:read).with(catalog_path).and_raise(Errno::EACCES, catalog_path)
+
+          output = result
+          expect(output['files']).to eq(group_key => 'private key file')
+          expect(output['catalog']).to be_nil
+          expect(output['warnings']).to eq([unavailable_note('could not be read (Permission denied)')])
+        end
+      end
+
+      describe 'a catalog that may be out of date' do
+        def missed_note(settings)
+          "#{settings} were not read, so the files that they name are not copied: copy those #{copy_yourself}."
+        end
+
+        it "uses a catalog older than the PE Master group's settings, with a note" do
+          stub_groups(pe_master(classes: profile(carried), config_data: { code_management => { 'git_oauth_token' => '/tokens/new' } }))
+          stub_catalog(cmg: { 'git_oauth_token' => '/tokens/old' })
+
+          output = result
+          expect(output['files']).to eq('/tokens/old' => 'OAuth token file', group_key => 'private key file')
+          expect(output['warnings']).to eq([
+                                             "The catalog cached at #{catalog_path} is older than the PE Master node group's settings, which have other " \
+                                             "values for: #{code_management}::git_oauth_token. #{missed_note('Code Manager settings changed since then')}",
+                                           ])
+        end
+
+        it 'says nothing about configuration data that had no effect because the catalog has Code Manager off' do
+          stub_groups(pe_master(classes: profile(carried.merge('code_manager_auto_configure' => false)), config_data: { code_manager => { 'deploy_pool_size' => 4 } }))
+          stub_catalog_code_manager_off
+
+          expect(result).not_to have_key('warnings')
+        end
+
+        it "notes an old catalog, and one compiled in an environment other than the agent's" do
+          allow(task).to receive(:now).and_return(Time.utc(2026, 12, 7, 5, 30, 0))
+          allow(task).to receive(:agent_setting).with(:environment).and_return('feature_cm')
+          stub_catalog
+
+          expect(result['warnings']).to eq([
+                                             "The catalog cached at #{catalog_path} is 3 days old, more than twice the agent's run interval (30 minutes) " \
+                                             'on primary.example.com, so its agent may be disabled, failing or in noop mode. ' \
+                                             "#{missed_note('Code Manager settings changed since then')}",
+                                             "The catalog cached at #{catalog_path} was compiled in the environment 'production', but the agent " \
+                                             "on primary.example.com is set to 'feature_cm' (expected where the classifier sets its environment). " \
+                                             "#{missed_note("Code Manager settings in Hiera data in 'feature_cm' only")}",
+                                           ])
+        end
+
+        it 'says what to copy when it cannot check the catalog' do
+          allow(task).to receive(:agent_setting).with(:runinterval).and_raise(NoMethodError, 'SECRET')
+          allow(task).to receive(:agent_setting).with(:environment).and_call_original
+          allow(Puppet.settings).to receive(:values).and_raise(Puppet::Settings::SettingsError, 'SECRET')
+          stub_catalog
+
+          output, = run_task
+          warnings = JSON.parse(output.first)['warnings']
+          expect(warnings.size).to eq(2)
+          advice = "If you changed Code Manager settings since its last Puppet run, copy the files that they name #{copy_yourself}."
+          expect(warnings[0]).to match(%r{\ACould not check the catalog's age on primary\.example\.com \(NoMethodError at [^)]*\)\. #{Regexp.escape(advice)}\z})
+          expect(warnings[1]).to eq("The agent's environment setting on primary.example.com is not valid (Puppet::Settings::SettingsError), so the catalog was not " \
+                                    "checked against it. If you changed Code Manager settings since its last Puppet run, copy the files that they name #{copy_yourself}.")
+          expect(output.first).not_to include('SECRET')
+        end
       end
     end
   end

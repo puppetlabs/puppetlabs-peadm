@@ -310,7 +310,7 @@ plan peadm::add_replica(
       "${result.target.name}: ${detail}"
     }.join("\n\n")
 
-    fail_plan(@("MSG")/L)
+    fail_plan(@("MSG"/L))
       peadm::provision_replica (enable) failed; the replica was provisioned but not enabled. \
       Underlying error:
 
@@ -327,6 +327,16 @@ plan peadm::add_replica(
         $replica_postgresql_target,
         $replica_target,
   ]))
+
+  # Copy the Code Manager deploy key, which peadm::install writes to a replica
+  # too, and the other key and token files that Code Manager settings name
+  # (PE-48752). Last: the files go to pe-puppet, which the replica has only once
+  # it is provisioned, and a failed copy is only a warning (see
+  # peadm::util::copy_code_manager_files).
+  run_plan('peadm::util::copy_code_manager_files',
+    source_host => $primary_target,
+    target_host => $replica_target,
+  )
 
   return("Added replica ${replica_target}")
 }

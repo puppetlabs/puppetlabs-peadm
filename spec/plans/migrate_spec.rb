@@ -1709,7 +1709,7 @@ describe 'peadm::migrate' do
       expect(result.value.kind).to eq('peadm/invalid-code-manager-settings')
       expect(result.value.msg).to eq(
         "These Code Manager settings on #{old_primary_host} have values of the wrong type: " \
-        "#{prefix}r10k_private_key in the PE Master node group (expected an absolute file path with no '..' segment or control character), " \
+        "#{prefix}r10k_private_key in the PE Master node group (expected an absolute file path with no '..' segment or control character, that does not end in '/'), " \
         "#{prefix}r10k_known_hosts in /etc/puppetlabs/enterprise/conf.d/pe.conf (expected an array of hashes, each with a name, type and key, all non-empty text), " \
         "#{prefix}r10k_git_provider in the PE Master node group (expected 'rugged' or 'shellgit'). " \
         "Nothing has been changed: fix them on #{old_primary_host}, then run peadm::migrate again.",
@@ -2039,7 +2039,7 @@ describe 'peadm::migrate' do
         expect(result.value.msg).to eq(
           "These Code Manager settings on #{old_primary_host} have values of the wrong type: " \
           "#{cmg}::git_repositories in the old primary's catalog (expected files named by absolute paths with no '..' segment " \
-          'or control character). ' \
+          "or control character, that do not end in '/'). " \
           "Nothing has been changed: fix them on #{old_primary_host}, then run peadm::migrate again. A setting from the catalog is fixed " \
           "where it is set (Hiera data in the control repo, pe.conf, or the PE Master node group's configuration data), and then Puppet " \
           "must run on #{old_primary_host} so that its cached catalog has the change.",
@@ -2097,14 +2097,18 @@ describe 'peadm::migrate' do
         end
       end
 
-      # Until PE-48752, add_replica copies none of them.
-      it 'says which files to copy to the replica, which add_replica does not copy, before it runs and when the migration finishes' do
+      # add_replica copies the files that the new primary's settings name
+      # (PE-48752), so the warning names only those that a setting that holds
+      # a secret names: it is not carried, so the new primary may not name them.
+      it 'says which files add_replica may not copy to the replica, before it runs and when the migration finishes' do
         stub_full_flow!
         other_key = '/srv/keys/b.rsa'
-        stub_code_manager_catalog!({ 'r10k_private_key' => key_path }, catalog_settings: {}, key_files: { "#{cmg}::git_repositories" => [other_key] })
-        warning = 'add_replica does not copy the Code Manager files to new_replica. ' \
-                  "Copy these files from #{new_primary_host} to the same paths on new_replica, owned by pe-puppet with mode 0600, " \
-                  "before you promote it: #{key_path}, #{other_key}."
+        stub_code_manager_catalog!({ 'r10k_private_key' => key_path }, catalog_settings: {}, secrets: ["#{cmg}::git_repositories"],
+                                                                       key_files: { "#{cmg}::git_repositories" => [other_key, key_path] })
+        warning = "add_replica copies to new_replica only the Code Manager files that settings on #{new_primary_host} name, and these were copied " \
+                  "to #{new_primary_host} for settings that migrate does not carry, or carries without some of their entries: " \
+                  "#{other_key}. Once you set those on #{new_primary_host}, copy any of these files that new_replica does not have from #{new_primary_host} to the same " \
+                  'paths on new_replica, owned by pe-puppet with mode 0600, before you promote it.'
         expect_out_message.with_params("Warning: #{warning}")
         expect_out_message.with_params("Warning: migration finished, but #{warning}")
 
@@ -2115,16 +2119,78 @@ describe 'peadm::migrate' do
         end
       end
 
-      it 'has said which files to copy to the replica when add_replica fails' do
+      it 'has said which files add_replica may not copy when add_replica fails' do
         stub_full_flow!
         other_key = '/srv/keys/b.rsa'
-        stub_code_manager_catalog!({ 'r10k_private_key' => key_path }, catalog_settings: {}, key_files: { "#{cmg}::git_repositories" => [other_key] })
+        stub_code_manager_catalog!({ 'r10k_private_key' => key_path }, catalog_settings: {}, secret_entries: { "#{cmg}::git_repositories" => ['[1]'] },
+                                                                       key_files: { "#{cmg}::git_repositories" => [other_key] })
         expect_plan('peadm::add_replica').error_with('msg' => 'provision failed', 'kind' => 'peadm/test')
-        expect_out_message.with_params(message_containing('add_replica does not copy')).be_called_times(1)
+        expect_out_message.with_params(message_containing("these were copied to #{new_primary_host} for settings", other_key)).be_called_times(1)
 
         with_downloaded_key do
           with_downloaded_key(other_key) do
             expect(run_plan('peadm::migrate', base_params.merge('replica_host' => 'new_replica'))).not_to be_ok
+          end
+        end
+      end
+
+      it 'says nothing about files add_replica may not copy when carried settings name every file' do
+        stub_full_flow!
+        other_key = '/srv/keys/b.rsa'
+        stub_code_manager_catalog!({ 'r10k_private_key' => key_path }, catalog_settings: { "#{cmg}::git_repositories" => [] },
+                                                                       key_files: { "#{cmg}::git_repositories" => [other_key] })
+        expect_plan('peadm::add_replica').be_called_times(1)
+        expect_out_message.with_params(message_containing('add_replica copies to')).not_be_called
+
+        with_downloaded_key do
+          with_downloaded_key(other_key) do
+            expect(run_plan('peadm::migrate', base_params.merge('replica_host' => 'new_replica'))).to be_ok
+          end
+        end
+      end
+
+      # git_private_key is carried (and so on the new primary's pe.conf), so add_replica
+      # copies the file it names, though a secret git_repositories entry names it too.
+      it 'says nothing about a file that a carried setting names as well as a setting that holds a secret' do
+        stub_full_flow!
+        shared_key = '/srv/keys/shared.rsa'
+        stub_code_manager_catalog!({ 'r10k_private_key' => key_path }, catalog_settings: { "#{cmg}::git_private_key" => shared_key },
+                                                                       secrets: ["#{cmg}::git_repositories"],
+                                                                       key_files: { "#{cmg}::git_private_key" => [shared_key], "#{cmg}::git_repositories" => [shared_key] })
+        expect_out_message.with_params(message_containing('add_replica copies to')).not_be_called
+
+        with_downloaded_key do
+          with_downloaded_key(shared_key) do
+            expect(run_plan('peadm::migrate', base_params.merge('replica_host' => 'new_replica'))).to be_ok
+          end
+        end
+      end
+
+      it 'names a file once when two settings that hold a secret name it' do
+        stub_full_flow!
+        shared_key = '/srv/keys/shared.rsa'
+        stub_code_manager_catalog!({ 'r10k_private_key' => key_path }, catalog_settings: {},
+                                                                       secrets: ["#{cmg}::git_repositories", "#{cmg}::git_oauth_token"],
+                                                                       key_files: { "#{cmg}::git_repositories" => [shared_key], "#{cmg}::git_oauth_token" => [shared_key] })
+        expect_out_message.with_params(message_containing("or carries without some of their entries: #{shared_key}. Once you set")).be_called_times(2)
+
+        with_downloaded_key do
+          with_downloaded_key(shared_key) do
+            expect(run_plan('peadm::migrate', base_params.merge('replica_host' => 'new_replica'))).to be_ok
+          end
+        end
+      end
+
+      it 'says nothing about files add_replica may not copy without a replica' do
+        stub_full_flow!
+        other_key = '/srv/keys/b.rsa'
+        stub_code_manager_catalog!({ 'r10k_private_key' => key_path }, catalog_settings: {}, secrets: ["#{cmg}::git_repositories"],
+                                                                       key_files: { "#{cmg}::git_repositories" => [other_key] })
+        expect_out_message.with_params(message_containing('add_replica copies to')).not_be_called
+
+        with_downloaded_key do
+          with_downloaded_key(other_key) do
+            expect(run_plan('peadm::migrate', base_params)).to be_ok
           end
         end
       end
@@ -2135,14 +2201,6 @@ describe 'peadm::migrate' do
         expect_command('chown -h pe-puppet:pe-puppet ').not_be_called
 
         expect(run_plan('peadm::migrate', base_params)).to be_ok
-      end
-
-      it 'says nothing about files to copy to a replica when it copied none' do
-        stub_full_flow!
-        stub_code_manager_catalog!({ 'r10k_remote' => remote }, catalog_settings: { "#{cm}::sources" => sources })
-        expect_out_message.with_params(message_containing('add_replica does not copy')).not_be_called
-
-        expect(run_plan('peadm::migrate', base_params.merge('replica_host' => 'new_replica'))).to be_ok
       end
 
       it "uses the PE Master group's r10k_known_hosts over the catalog's, and checks only that one" do

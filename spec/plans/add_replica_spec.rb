@@ -1,13 +1,18 @@
 require 'spec_helper'
+require 'tmpdir'
 
 describe 'peadm::add_replica' do
   include BoltSpec::Plans
 
+  # The Code Manager file copy (PE-48752) has its own spec,
+  # spec/plans/util/copy_code_manager_files_spec.rb; examples that test it
+  # here expect the plan explicitly.
   def allow_standard_non_returning_calls
     allow_apply
     allow_any_task
     allow_any_command
     allow_any_out_message
+    allow_plan('peadm::util::copy_code_manager_files')
   end
 
   describe 'basic functionality' do
@@ -125,6 +130,34 @@ describe 'peadm::add_replica' do
       expect(result).not_to be_ok
       expect(result.value.msg).to match(%r{pg_basebackup})
       expect(result.value.msg).not_to match(%r{RBAC token})
+    end
+
+    # The enable step's own error message used to be unreachable: a misplaced
+    # heredoc flag made the plan fail with "Resource type not found: L" instead.
+    it 'fails and surfaces the error when the replica is provisioned but cannot be enabled' do
+      allow_standard_non_returning_calls
+      expect_task('peadm::code_manager_enabled').always_return(code_manager_enabled)
+      expect_task('peadm::get_peadm_config').always_return(cfg)
+      expect_task('peadm::cert_data').always_return(certdata).be_called_times(4)
+      expect_task('peadm::cert_valid_status').always_return(certstatus)
+      expect_task('package').always_return({ 'status' => 'uninstalled' })
+      expect_plan('peadm::util::copy_file').be_called_times(5)
+      expect_task('peadm::provision_replica').be_called_times(2).return do |targets:, params:, **_kwargs|
+        Bolt::ResultSet.new(targets.map do |target|
+          if params['action'] == 'enable'
+            Bolt::Result.new(target, error: { 'msg' => 'These services are not running', 'kind' => 'puppetlabs.tasks/task-error' })
+          else
+            Bolt::Result.new(target, value: {})
+          end
+        end)
+      end
+
+      expect_out_verbose.with_params('Current config is...')
+      expect_out_verbose.with_params('Updating classification to...')
+      result = run_plan('peadm::add_replica', params)
+      expect(result).not_to be_ok
+      expect(result.value.msg).to match(%r{peadm::provision_replica \(enable\) failed; the replica was provisioned but not enabled})
+      expect(result.value.msg).to match(%r{These services are not running})
     end
 
     it 'retries provision_replica once and succeeds after a transient orchestrator connection-closed error' do
@@ -273,6 +306,7 @@ describe 'peadm::add_replica' do
       allow_task('peadm::cert_data').always_return(certdata)
       allow_task('peadm::cert_valid_status').always_return({ 'certificate-status' => 'valid', 'reason' => 'ok' })
       allow_task('package').always_return({ 'status' => 'uninstalled' })
+      allow_plan('peadm::util::copy_code_manager_files')
       allow_any_command.return do |targets:, command:, **|
         call_log << [targets.map(&:name), command]
         results = targets.map do |target|
@@ -430,6 +464,192 @@ describe 'peadm::add_replica' do
 
         expect(index_of(call_log, 'puppet infrastructure forget new-replica.example.com', 'primary')).not_to be_nil
         expect(index_of(call_log, 'puppet infrastructure forget 10.0.0.7')).to be_nil
+      end
+    end
+  end
+
+  # peadm::install writes the Code Manager deploy key to the replica, so
+  # add_replica copies it too, with the other private key and OAuth token
+  # files that Code Manager settings name (PE-48752): from the primary once the
+  # replica is provisioned, enabled and has its Puppet service started. The
+  # copy itself is covered in spec/plans/util/copy_code_manager_files_spec.rb.
+  describe 'copying the Code Manager files' do
+    let(:params) { { 'primary_host' => 'primary', 'replica_host' => 'replica' } }
+    let(:cfg) { { 'params' => { 'primary_host' => 'primary' } } }
+    let(:certdata) do
+      {
+        'certificate-exists' => true,
+        'certname'           => 'primary',
+        'extensions'         => { '1.3.6.1.4.1.34380.1.1.9813' => 'A' },
+        'dns-alt-names'      => []
+      }
+    end
+    let(:key_path) { '/etc/puppetlabs/puppetserver/ssh/id-control_repo.rsa' }
+    let(:token_path) { '/etc/puppetlabs/puppetserver/tokens/github.token' }
+    let(:download_dir) { Dir.mktmpdir('pe48752') }
+    let(:local_key) { File.join(download_dir, 'id-control_repo.rsa').tap { |path| File.write(path, 'KEY') } }
+    let(:local_token) { File.join(download_dir, 'github.token').tap { |path| File.write(path, 'TOKEN') } }
+
+    after(:each) { FileUtils.rm_rf(download_dir) }
+
+    # BoltSpec compares out::message stubs with ==, so use a matcher object that
+    # "equals" any message containing all the given texts.
+    def message_containing(*texts)
+      matcher = Object.new
+      matcher.define_singleton_method(:to_str) { "message-containing-#{texts.join('+')}" }
+      matcher.define_singleton_method(:==) { |message| texts.all? { |text| message.to_s.include?(text) } }
+      matcher
+    end
+
+    def command_result(target, command, stdout: '', stderr: '', exit_code: 0)
+      Bolt::Result.for_command(target, { 'stdout' => stdout, 'stderr' => stderr, 'merged_output' => stdout + stderr, 'exit_code' => exit_code },
+                               'command', command, [])
+    end
+
+    # Everything add_replica needs to finish. `events` records, in run order,
+    # each provision_replica action and each command. `responses` maps a
+    # command to command_result arguments.
+    def stub_replica_flow(events, responses = {})
+      allow_apply
+      allow_any_task
+      allow_any_out_message
+      allow_any_out_verbose
+      allow_task('peadm::code_manager_enabled').always_return({ 'code_manager_enabled' => true })
+      allow_task('peadm::get_peadm_config').always_return(cfg)
+      allow_task('peadm::cert_data').always_return(certdata)
+      allow_task('peadm::cert_valid_status').always_return({ 'certificate-status' => 'valid', 'reason' => 'ok' })
+      allow_task('package').always_return({ 'status' => 'uninstalled' })
+      allow_plan('peadm::util::copy_file')
+      allow_task('peadm::provision_replica').return do |targets:, params:, **_kwargs|
+        events << "provision_replica #{params['action']}"
+        Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: {}) })
+      end
+      allow_any_command.return do |targets:, command:, **_kwargs|
+        events << command
+        Bolt::ResultSet.new(targets.map { |target| command_result(target, command, **responses.fetch(command, {})) })
+      end
+    end
+
+    it 'copies the files from the primary to the replica after the replica is provisioned, enabled and has its Puppet service started' do
+      events = []
+      stub_replica_flow(events)
+      expect_plan('peadm::util::copy_code_manager_files').be_called_times(1).return do |params:, **_kwargs|
+        events << 'copy_code_manager_files'
+        expect(Array(params['source_host']).map(&:name)).to eq(['primary'])
+        expect(Array(params['target_host']).map(&:name)).to eq(['replica'])
+        Bolt::PlanResult.new(nil, 'success')
+      end
+
+      result = run_plan('peadm::add_replica', params)
+
+      expect(result).to be_ok
+      expect(result.value).to match(%r{\AAdded replica })
+      # modify_certificate (run by component_install) starts the Puppet service
+      # again, earlier on, when it was running, so compare with the last start.
+      expect(events.last).to eq('copy_code_manager_files')
+      expect(events.index('provision_replica provision')).to be < events.index('provision_replica enable')
+      expect(events.index('provision_replica enable')).to be < events.rindex('systemctl start puppet.service')
+    end
+
+    it 'does not copy the files when the replica could not be provisioned' do
+      stub_replica_flow([])
+      allow_task('peadm::provision_replica').error_with('kind' => 'puppetlabs.tasks/task-error', 'msg' => 'pg_basebackup: error: could not connect to server')
+      expect_plan('peadm::util::copy_code_manager_files').not_be_called
+      expect_task('peadm::get_code_manager_config').not_be_called
+
+      # For this reason, not an earlier failure that would pass the example by itself.
+      result = run_plan('peadm::add_replica', params)
+      expect(result).not_to be_ok
+      expect(result.value.msg).to match(%r{peadm::provision_replica failed; the replica was not provisioned.*pg_basebackup}m)
+    end
+
+    it 'does not copy the files when the replica could not be enabled' do
+      stub_replica_flow([])
+      allow_task('peadm::provision_replica').return do |targets:, params:, **_kwargs|
+        Bolt::ResultSet.new(targets.map do |target|
+          if params['action'] == 'enable'
+            Bolt::Result.new(target, error: { 'msg' => 'These services are not running', 'kind' => 'puppetlabs.tasks/task-error' })
+          else
+            Bolt::Result.new(target, value: {})
+          end
+        end)
+      end
+      expect_plan('peadm::util::copy_code_manager_files').not_be_called
+
+      result = run_plan('peadm::add_replica', params)
+      expect(result).not_to be_ok
+      expect(result.value.msg).to match(%r{the replica was provisioned but not enabled.*These services are not running}m)
+    end
+
+    # Extra large: the replica's PostgreSQL host is a separate host.
+    it 'copies the files to the replica, not to its PostgreSQL host, when it has one' do
+      stub_replica_flow([])
+      expect_plan('peadm::util::copy_code_manager_files').be_called_times(1).return do |params:, **_kwargs|
+        expect(Array(params['target_host']).map(&:name)).to eq(['replica'])
+        Bolt::PlanResult.new(nil, 'success')
+      end
+
+      expect(run_plan('peadm::add_replica', params.merge('replica_postgresql_host' => 'replica-pg'))).to be_ok
+    end
+
+    # One run through the real copy: the files the task names on the primary
+    # are put in place on the replica, and a failed copy leaves add_replica
+    # finished. The copy itself is covered in
+    # spec/plans/util/copy_code_manager_files_spec.rb.
+    context 'with the real copy' do
+      let(:staging) { '/tmp/peadm-code-manager.AbC123xyz0' }
+      let(:mktemp_command) { 'mktemp -d /tmp/peadm-code-manager.XXXXXXXXXX' }
+
+      def stub_code_manager_files!(files)
+        allow_task('peadm::get_code_manager_config').with_targets(['primary']).with_params('files_only' => true, '_catch_errors' => true)
+                                                    .always_return({ 'files' => files, 'not_copied' => [], 'catalog' => 'production' })
+      end
+
+      def place_command(path, index)
+        "umask 022 && mkdir -p #{File.dirname(path)} && chmod 0600 #{staging}/#{index} && chown pe-puppet:pe-puppet #{staging}/#{index} && mv -fT #{staging}/#{index} #{path}"
+      end
+
+      def stub_downloads!
+        { key_path => local_key, token_path => local_token }.each do |path, local|
+          allow_download(path).return do |targets:, **_kwargs|
+            Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'path' => local }) })
+          end
+        end
+      end
+
+      it 'puts each file on the replica at the same path, with mode 0600, owned by pe-puppet' do
+        events = []
+        stub_replica_flow(events, mktemp_command => { stdout: "#{staging}\n" })
+        stub_code_manager_files!({ key_path => 'private key file', token_path => 'OAuth token file' })
+        stub_downloads!
+        expect_upload(local_key).with_destination("#{staging}/0").with_targets(['replica'])
+        expect_upload(local_token).with_destination("#{staging}/1").with_targets(['replica'])
+        expect_out_message.with_params("Copied the Code Manager private key file #{key_path} from primary to replica, owned by pe-puppet with mode 0600.")
+        expect_out_message.with_params("Copied the Code Manager OAuth token file #{token_path} from primary to replica, owned by pe-puppet with mode 0600.")
+
+        result = run_plan('peadm::add_replica', params)
+
+        expect(result).to be_ok
+        expect(result.value).to match(%r{\AAdded replica })
+        expect(events.last(4)).to eq([mktemp_command, place_command(key_path, 0), place_command(token_path, 1), "rm -rf #{staging}"])
+        expect([local_key, local_token].map { |path| File.exist?(path) }).to eq([false, false])
+      end
+
+      # The replica is provisioned and enabled by now: a failed copy must not
+      # fail the plan, or a rerun would provision the replica again to fix a
+      # file copy.
+      it 'finishes with a warning, not a failure, when a file cannot be copied' do
+        stub_replica_flow([], mktemp_command => { stdout: "#{staging}\n" }, place_command(key_path, 0) => { stderr: 'chmod: Read-only file system', exit_code: 1 })
+        stub_code_manager_files!({ key_path => 'private key file' })
+        stub_downloads!
+        allow_any_upload
+        expect_out_message.with_params(message_containing("WARN  Couldn't copy the Code Manager private key file #{key_path} from primary to replica",
+                                                          'Read-only file system'))
+
+        result = run_plan('peadm::add_replica', params)
+
+        expect(result).to be_ok
+        expect(result.value).to match(%r{\AAdded replica })
       end
     end
   end

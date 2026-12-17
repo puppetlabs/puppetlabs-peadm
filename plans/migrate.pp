@@ -226,10 +226,10 @@ plan peadm::migrate (
   # names and key types of SSH host keys. File paths are printed only when the
   # task finds a file that is not one to copy, when a copy, the delete of its
   # local copy or the chown after the install fails, in the warning about
-  # files to copy to a replica, and in the task's notes about the catalog, the
-  # files to copy, the SSH host keys file and conf.d files. (With
-  # replica_host, add_replica's copy to the replica names its key too, even
-  # when it works.)
+  # files that add_replica may not copy to a replica, and in the task's notes
+  # about the catalog, the files to copy, the SSH host keys file and conf.d
+  # files. (With replica_host, add_replica prints the path of each file it
+  # copies to the replica, or cannot copy.)
   $old_primary_target = get_targets($old_primary_host)[0]
   # For messages: the hosts may be given as one-element lists, which would
   # print with brackets. ($new_primary_certname is set by the check above.)
@@ -238,21 +238,16 @@ plan peadm::migrate (
   $old_primary_pe_conf = peadm::get_pe_conf($old_primary_target)
   $code_manager_types = {
     'r10k_remote'       => String[1],
-    # A file under /, with no '..' segment. The key may live anywhere, so the path
-    # is not confined to a directory: the plan downloads this file as root from
-    # the old primary, and uploads, chmods and (after the install) chowns it as
-    # root at the same path on the new primary, replacing what is there. No
-    # control character, Unicode format character or line or paragraph
-    # separator either, which would change how the messages that name it look.
-    # The files that settings from the catalog name are checked against this
-    # too.
-    'r10k_private_key'  => Pattern[/\A(?!.*\/\.\.(?:\/|\z))\/[^[:cntrl:]\p{Cf}\p{Zl}\p{Zp}]*[^\/[:cntrl:]\p{Cf}\p{Zl}\p{Zp}]\z/],
+    # The plan copies this file as root to the same path on the new primary.
+    # The files that settings from the catalog name are checked against the
+    # same type.
+    'r10k_private_key'  => Peadm::Code_manager_file_path,
     'r10k_known_hosts'  => Array[Hash],
     'r10k_git_provider' => Enum['rugged', 'shellgit'],
   }
   $code_manager_expected = {
     'r10k_remote'       => 'a non-empty string',
-    'r10k_private_key'  => "an absolute file path with no '..' segment or control character",
+    'r10k_private_key'  => "an absolute file path with no '..' segment or control character, that does not end in '/'",
     'r10k_known_hosts'  => 'an array of hashes, each with a name, type and key, all non-empty text',
     'r10k_git_provider' => "'rugged' or 'shellgit'",
   }
@@ -376,7 +371,7 @@ plan peadm::migrate (
       ["puppet_enterprise::profile::master::${setting}", $value]
   })
   $invalid_key_files = $catalog_key_files.filter |$_setting, $paths| {
-    !($paths =~ Array[$code_manager_types['r10k_private_key']])
+    !($paths =~ Array[Peadm::Code_manager_file_path])
   }.keys
   unless empty($invalid_settings) and empty($invalid_key_files) {
     $invalid_setting_descriptions = $invalid_settings.map |$setting| {
@@ -384,7 +379,7 @@ plan peadm::migrate (
       "puppet_enterprise::profile::master::${setting} in ${source} (expected ${code_manager_expected[$setting]})"
     }
     $invalid_key_file_descriptions = $invalid_key_files.map |$setting| {
-      "${setting} in the old primary's catalog (expected files named by absolute paths with no '..' segment or control character)"
+      "${setting} in the old primary's catalog (expected files named by absolute paths with no '..' segment or control character, that do not end in '/')"
     }
     $invalid_descriptions = ($invalid_setting_descriptions + $invalid_key_file_descriptions).join(', ')
     $from_catalog = !empty($invalid_key_files) or ('r10k_known_hosts' in $invalid_settings and $known_hosts_source =~ /catalog/)
@@ -646,14 +641,25 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
     }
   }
 
-  # The files that add_replica does not copy to a replica (see below): all of
-  # them, until PE-48752 makes it copy the PE Master group's deploy key.
-  $replica_files_warning = if $replica_host and !empty($code_manager_files) {
+  # add_replica copies the files that the new primary's settings name
+  # (PE-48752), so it skips a file that only a setting that is not carried
+  # names (one that holds a secret), or that only some entries of a setting
+  # carried without its secret entries (git_repositories) name: key_files has
+  # the files of every entry of such a setting. Those files are on the new
+  # primary already, so list them for the operator to copy to the replica.
+  $not_carried_settings = $code_manager_secrets + $code_manager_secret_entries.keys
+  $carried_files = [$code_manager_settings['r10k_private_key']] + $catalog_key_files.filter |$setting, $_paths| {
+    !($setting in $not_carried_settings)
+  }.values.flatten
+  $secret_files = $code_manager_files - $carried_files
+  $replica_files_warning = if $replica_host and !empty($secret_files) {
     $replica_name = get_targets($replica_host)[0].peadm::certname()
     @("MSG"/L)
-      add_replica does not copy the Code Manager files to ${replica_name}. \
-      Copy these files from ${new_primary_name} to the same paths on ${replica_name}, owned by pe-puppet \
-      with mode 0600, before you promote it: ${code_manager_files.join(', ')}.
+      add_replica copies to ${replica_name} only the Code Manager files that settings on ${new_primary_name} name, \
+      and these were copied to ${new_primary_name} for settings that migrate does not carry, or carries without some of \
+      their entries: ${secret_files.join(', ')}. Once you set those on ${new_primary_name}, copy any of these files that \
+      ${replica_name} does not have from ${new_primary_name} to the same paths on ${replica_name}, owned by pe-puppet \
+      with mode 0600, before you promote it.
       |- MSG
   }
 
@@ -918,9 +924,9 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
 
   # provision a replica if one is provided
   if $replica_host {
-    # TODO PE-48752: add_replica copies no Code Manager file to the replica:
-    # say which before it runs, so that a failure there does not lose it, and
-    # again when the migration finishes.
+    # Say which files add_replica may not copy before it runs, so that a
+    # failure there does not lose the warning, and again when the migration
+    # finishes.
     if $replica_files_warning {
       out::message("Warning: ${replica_files_warning}")
     }

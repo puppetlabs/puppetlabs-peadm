@@ -6,7 +6,9 @@ Manual procedures are documented in [recovery.md](recovery.md)
 
 ## Recover from failed Puppet primary server
 
-1. Promote the replica ([official docs](https://puppet.com/docs/pe/2019.8/dr_configure.html#dr-promote-replica))
+1. Promote the replica ([official docs](https://puppet.com/docs/pe/2019.8/dr_configure.html#dr-promote-replica)).
+
+   Before you promote it, check that the replica has the private key and OAuth token files that Code Manager used on the failed primary, at the same paths (take the list from your records or a backup if you cannot reach it): `add_replica` copies them when it adds the replica, but not files added or changed on the primary since, and earlier releases copied none of them ([Add Replica](../add_replica.md#the-code-manager-files)).
 2. [Replace missing or failed replica Puppet primary server](#replace-missing-or-failed-replica-puppet-server)
 
 ## Replace missing or failed replica Puppet primary server
