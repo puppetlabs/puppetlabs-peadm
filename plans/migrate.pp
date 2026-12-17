@@ -932,7 +932,7 @@ group's configuration data), and then Puppet must run on ${old_primary_name} so 
   }
 
   # ensure puppet agent enabled on the hosts we migrated to
-  run_command('puppet agent --enable', $new_hosts)
+  run_command('/opt/puppetlabs/bin/puppet agent --enable', $new_hosts)
 
   if $upgrade_version and $upgrade_version != '' and !empty($upgrade_version) {
     run_plan('peadm::upgrade', {
