@@ -531,7 +531,7 @@ describe 'peadm::restore' do
       Bolt::ResultSet.new(targets.map do |target|
         Bolt::Result.new(target, value: {
                            'stdout' => "active: pe-workflow-service\nStopping pe-workflow-service",
-                           'stderr' => 'Could not stop pe-workflow-service',
+                           'stderr' => 'Could not stop pe-workflow-service.',
                            'exit_code' => 3,
                            '_error' => { 'kind' => 'puppetlabs.tasks/command-error', 'msg' => 'The command failed with exit code 3', 'details' => {} },
                          })
@@ -593,7 +593,7 @@ describe 'peadm::restore' do
       end
     end
 
-    context 'when the stop cannot run at all' do
+    context 'when the stop before anything is restored cannot run at all' do
       it "fails the plan with Bolt's reason, as there is no output" do
         fail_command(nth_stop: 1) { |targets| connection_error(targets) }
         result = run_plan('peadm::restore', migration_params)
@@ -630,10 +630,10 @@ describe 'peadm::restore' do
           'Stopping the infra-assistant, patching and workflow services again before their keys are restored failed on primary: ' \
           'active: pe-workflow-service Stopping pe-workflow-service Could not stop pe-workflow-service. ' \
           'The restore is incomplete: the PE services it stopped are still stopped, and depending on the restore type ' \
-          'and options part of the backup may already have been restored, but no secret keys yet. Fix the cause (if a ' \
-          "service did not stop, 'systemctl status' says why), start the PE services again with 'puppet infrastructure " \
-          "configure --no-recover' and then 'puppet agent -t' on primary, and only then " \
-          'run the restore again, as it uses the console and PuppetDB.',
+          'and options part of the backup may already have been restored, but the plan has not put back any service ' \
+          "secret keys yet. Fix the cause (if a service did not stop, 'systemctl status' on primary says why), start " \
+          "the PE services again with 'puppet infrastructure configure --no-recover' and then 'puppet agent -t' there, " \
+          'and only then run the restore again, as it uses the console and PuppetDB.',
         )
         expect(call_log.count { |c| app_services_stop?(c) }).to eq(2)
         expect(secrets_command('workflow')).to be_nil

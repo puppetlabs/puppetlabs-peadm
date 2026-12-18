@@ -483,10 +483,11 @@ plan peadm::restore (
       fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $restop['exit_code'] })
         ${restop_app_services_step} failed on ${primary_target.peadm::certname()}: ${regsubst(peadm::result_output($restop, 600), /\.\z/, '')}. \
         The restore is incomplete: the PE services it stopped are still stopped, and depending on the restore type \
-        and options part of the backup may already have been restored, but no secret keys yet. Fix the cause (if a \
-        service did not stop, 'systemctl status' says why), start the PE services again with 'puppet infrastructure \
-        configure --no-recover' and then 'puppet agent -t' on ${primary_target.peadm::certname()}, and only then \
-        run the restore again, as it uses the console and PuppetDB.
+        and options part of the backup may already have been restored, but the plan has not put back any service \
+        secret keys yet. Fix the cause (if a service did not stop, 'systemctl status' on \
+        ${primary_target.peadm::certname()} says why), start the PE services again with 'puppet infrastructure \
+        configure --no-recover' and then 'puppet agent -t' there, and only then run the restore again, as it uses \
+        the console and PuppetDB.
         |- MSG
       # lint:endignore
     }
