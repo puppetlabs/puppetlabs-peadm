@@ -60,4 +60,25 @@ describe 'peadm_spec::install_test_cluster' do
 
     expect(params['compiler_pool_address']).to be_nil
   end
+
+  # PE-49478: the CI-from-forks path (no CONSOLE_PASSWORD secret) passes an empty
+  # console_password, and the plan then makes one up. That has to go through the task,
+  # which guarantees the password meets PE's complexity policy, not a bare `tr` draw.
+  describe 'console_password' do
+    it 'generates one with peadm_spec::generate_console_password when none is given' do
+      expect_task('peadm_spec::generate_console_password').always_return('_output' => "Gen3rated-Passw0rd!\n")
+
+      params = forwarded_install_params('standard', 'console_password' => '')
+
+      expect(params['console_password']).to eq('Gen3rated-Passw0rd!')
+    end
+
+    it 'forwards the one it is given unchanged and does not generate another' do
+      expect_task('peadm_spec::generate_console_password').not_be_called
+
+      params = forwarded_install_params('standard')
+
+      expect(params['console_password']).to eq('puppetLabs123!')
+    end
+  end
 end
