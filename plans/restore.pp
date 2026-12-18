@@ -307,8 +307,9 @@ plan peadm::restore (
       fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $stop['exit_code'] })
         ${stop_app_services_step} failed on ${primary_target.peadm::certname()}: ${regsubst(peadm::result_output($stop, 600), /\.\z/, '')}. \
         Nothing has been restored yet. Fix the cause (if a service did not stop, 'systemctl status' on \
-        ${primary_target.peadm::certname()} says why), then run the restore again; until then, the services this \
-        step stopped before the failure stay stopped.
+        ${primary_target.peadm::certname()} says why), then run the restore again. The services this step stopped \
+        before the failure (the 'Stopping' lines above) stay stopped until then, and the restore starts them again \
+        only if PE has them enabled.
         |- MSG
       # lint:endignore
     }

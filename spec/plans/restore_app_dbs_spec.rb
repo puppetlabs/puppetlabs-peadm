@@ -576,6 +576,7 @@ describe 'peadm::restore' do
     context 'when one of the services fails to stop before anything is restored' do
       it 'fails the plan with the reason, before anything is restored' do
         fail_command(nth_stop: 1) { |targets| failing_stop(targets) }
+        expect_task('peadm::restore_classification').not_be_called
         result = run_plan('peadm::restore', migration_params)
         expect(result).not_to be_ok
         expect(result.value.kind).to eq('peadm/app-service-stop-failed')
@@ -584,10 +585,12 @@ describe 'peadm::restore' do
           'Stopping the infra-assistant, patching and workflow services failed on primary: ' \
           'active: pe-workflow-service Stopping pe-workflow-service Could not stop pe-workflow-service. ' \
           "Nothing has been restored yet. Fix the cause (if a service did not stop, 'systemctl status' on " \
-          'primary says why), then run the restore again; until then, the services this step stopped before the failure stay stopped.',
+          "primary says why), then run the restore again. The services this step stopped before the failure (the 'Stopping' " \
+          'lines above) stay stopped until then, and the restore starts them again only if PE has them enabled.',
         )
         expect(call_log.count { |c| app_services_stop?(c) }).to eq(1)
         expect(call_log.none? { |c| c.include?('systemctl stop pe-console-services') }).to be true
+        expect(call_log.none? { |c| c.include?('puppet-backup restore') }).to be true
         expect(secrets_command('workflow')).to be_nil
         expect(call_log.none? { |c| c.include?('pg_restore') }).to be true
       end
