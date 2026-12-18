@@ -35,10 +35,7 @@ plan peadm_spec::install_test_cluster (
   }
 
   # CI jobs triggered from forks don't have access to secrets, so use randomized input instead.
-  # The task makes sure the password meets PE's default policy (a digit, an uppercase letter, a
-  # lowercase letter and a special character); a bare random draw left out the digit about 3
-  # times in 100 and RBAC then rejected the password (PE-49478). The task also explains why '$'
-  # is not in the charset.
+  # The task makes sure the password meets PE's password policy, and explains the charset (PE-49478).
   if $console_password == '' {
     $cp = run_task('peadm_spec::generate_console_password', localhost).first['_output'].chomp
   } else {

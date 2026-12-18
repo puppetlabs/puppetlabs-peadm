@@ -66,7 +66,7 @@ describe 'peadm_spec::install_test_cluster' do
   # which guarantees the password meets PE's complexity policy, not a bare `tr` draw.
   describe 'console_password' do
     it 'generates one with peadm_spec::generate_console_password when none is given' do
-      expect_task('peadm_spec::generate_console_password').always_return('_output' => "Gen3rated-Passw0rd!\n")
+      expect_task('peadm_spec::generate_console_password').with_targets('localhost').always_return('_output' => "Gen3rated-Passw0rd!\n")
 
       params = forwarded_install_params('standard', 'console_password' => '')
 
