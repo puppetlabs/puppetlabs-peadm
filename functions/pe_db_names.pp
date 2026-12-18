@@ -16,7 +16,12 @@ function peadm::pe_db_names (
   $pe_2025_or_later = SemVerRange('>= 2025.0.0')
   $pe_2023_8_or_later = SemVerRange('>= 2023.8.0')
 
-  case $pe_ver {
+  # A semver range never matches a pre-release version (e.g. an RC build such
+  # as 2023.8.14-rc2-6-gdb7ea47), so compare only the X.Y.Z portion. A
+  # pre-release is therefore treated as the release it is a candidate for.
+  $release_version = regsubst($pe_ver, '-.*$', '')
+
+  case $release_version {
     # code-manager gained a database in 2026.0.0
     $pe_2026_or_later: {
       $original_db_names + [

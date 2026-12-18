@@ -25,6 +25,58 @@ describe 'peadm::pe_db_names' do
     end
   end
 
+  context 'pre-release PE builds' do
+    it 'treats an RC build as its release version' do
+      is_expected.to run.with_params('2023.8.14-rc2-6-gdb7ea47').and_return(original + ['pe-hac'])
+    end
+
+    it 'does not treat an RC of an earlier release as the later release' do
+      is_expected.to run.with_params('2025.2.9-rc1').and_return(original + ['pe-hac', 'pe-patching'])
+    end
+
+    # An RC is treated as its release version: it gets the database list of the
+    # release it is a candidate for, at every threshold in the function.
+    it 'gives a 2025.0.0 RC the patching database' do
+      is_expected.to run.with_params('2025.0.0-rc1').and_return(original + ['pe-hac', 'pe-patching'])
+    end
+
+    it 'gives a 2025.3.0 RC the infra-assistant database' do
+      is_expected.to run.with_params('2025.3.0-rc1').and_return(
+        original + ['pe-hac', 'pe-patching', 'pe-infra-assistant'],
+      )
+    end
+
+    it 'gives a 2025.6.0 RC the workflow database' do
+      is_expected.to run.with_params('2025.6.0-rc1').and_return(
+        original + ['pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow'],
+      )
+    end
+
+    it 'gives a 2025.11.0 RC the certificate authority database' do
+      is_expected.to run.with_params('2025.11.0-rc1').and_return(
+        original + ['pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow', 'pe-ca'],
+      )
+    end
+
+    it 'gives a 2026.0.0 RC the code-manager database' do
+      is_expected.to run.with_params('2026.0.0-rc1').and_return(
+        original + ['pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow', 'pe-ca', 'pe-code-manager'],
+      )
+    end
+
+    it 'does not give a 2025.10.9 RC the certificate authority database' do
+      is_expected.to run.with_params('2025.10.9-rc1').and_return(
+        original + ['pe-hac', 'pe-patching', 'pe-infra-assistant', 'pe-workflow'],
+      )
+    end
+
+    it 'does not give a 2025.5.9 RC the workflow database' do
+      is_expected.to run.with_params('2025.5.9-rc1').and_return(
+        original + ['pe-hac', 'pe-patching', 'pe-infra-assistant'],
+      )
+    end
+  end
+
   context 'PE 2025.0 and later' do
     it 'adds the patching database' do
       is_expected.to run.with_params('2025.0.0').and_return(original + ['pe-hac', 'pe-patching'])

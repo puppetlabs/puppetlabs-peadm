@@ -48,6 +48,22 @@ plan peadm_spec::test_migration(
     out::message('Migrated cluster is not healthy, verify status of services')
   }
 
+  # PE-48756: migrate runs Puppet on the new primary after it purges the old nodes, so its file-sync
+  # client list, client-tools node list and CA infrastructure inventory no longer name the old
+  # primary. When the migration also adds hosts or upgrades, later Puppet runs on the new primary
+  # clear them too, so only the test runs (matrix entries) that do neither tell this apart from the
+  # old behaviour. grep exits 1 when no file names it and 2 when it can't read a file; only 0 and 1
+  # are accepted, so a file that is missing or moved fails the check instead of passing it.
+  $old_primary_certname = $primary_target.peadm::certname()
+  $stale_lists = run_command(@("CMD"/L), $new_primary_target).first['stdout'].strip
+    grep -l -F -w -- ${stdlib::shell_escape($old_primary_certname)} \
+    /etc/puppetlabs/puppetserver/conf.d/file-sync.conf /etc/puppetlabs/client-tools/services.conf \
+    /etc/puppetlabs/puppetserver/ca/infra_inventory.txt; test $? -le 1
+    | CMD
+  unless empty($stale_lists) {
+    fail_plan("The new primary still names the purged old primary ${old_primary_certname} in: ${stale_lists.split(/\n/).join(', ')}")
+  }
+
   # PE-47864: the new primary's own certificate must not be revoked, and when the CA keeps a
   # pe-ca database its serial must be registered there exactly once with no serial issued twice.
   # A certificate numbered from a stale filesystem serial counter (PE-47863) carries a serial the

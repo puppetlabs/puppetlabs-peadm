@@ -508,6 +508,36 @@ describe 'peadm::upgrade' do
                       'version' => '2021.7.9')).to be_ok
     end
 
+    it 'moves delete-reports aside on a DR architecture for a pre-release version >= 2019.8' do
+      expect_task('peadm::cert_data').return_for_targets('primary' => trusted_primary, 'replica' => trusted_replica).be_called_times(1)
+      expect_task('peadm::read_file')
+        .with_params('path' => '/opt/puppetlabs/server/pe_build')
+        .always_return({ 'content' => '2021.7.3' })
+
+      expect_command(workaround_command).with_targets(['replica']).be_called_times(1)
+      expect_command(restore_command).with_targets(['replica']).be_called_times(1)
+
+      expect(run_plan('peadm::upgrade',
+                      'primary_host' => 'primary',
+                      'replica_host' => 'replica',
+                      'version' => '2021.7.9-rc1')).to be_ok
+    end
+
+    it 'does not touch delete-reports on a DR architecture for a pre-release version < 2019.8' do
+      expect_task('peadm::cert_data').return_for_targets('primary' => trusted_primary, 'replica' => trusted_replica).be_called_times(1)
+      expect_task('peadm::read_file')
+        .with_params('path' => '/opt/puppetlabs/server/pe_build')
+        .always_return({ 'content' => '2018.1.10' })
+
+      expect_command(workaround_command).not_be_called
+      expect_command(restore_command).not_be_called
+
+      expect(run_plan('peadm::upgrade',
+                      'primary_host' => 'primary',
+                      'replica_host' => 'replica',
+                      'version' => '2019.7.9-rc1')).to be_ok
+    end
+
     it 'does not touch delete-reports on a DR architecture upgrading to a version < 2019.8' do
       expect_task('peadm::cert_data').return_for_targets('primary' => trusted_primary, 'replica' => trusted_replica).be_called_times(1)
       expect_task('peadm::read_file')

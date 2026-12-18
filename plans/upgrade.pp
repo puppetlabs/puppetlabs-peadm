@@ -418,7 +418,10 @@ plan peadm::upgrade (
     # doesn't deal well with the PuppetDB database being on a separate node.
     # So, move it aside before running the upgrade.
     $pdbapps = '/opt/puppetlabs/server/apps/puppetdb/cli/apps'
-    $workaround_delete_reports = $arch['disaster-recovery'] and $_version =~ SemVerRange('>= 2019.8')
+    # A semver range never matches a pre-release version, so strip any suffix
+    # (e.g. -rc1) before comparing.
+    $release_version = regsubst($_version, '-.*$', '')
+    $workaround_delete_reports = $arch['disaster-recovery'] and $release_version =~ SemVerRange('>= 2019.8')
     if $workaround_delete_reports {
 # lint:ignore:strict_indent
       run_command(@("COMMAND"/$), $replica_target)
