@@ -284,8 +284,8 @@ plan peadm::restore (
   # example on a new primary in a migration) by the final Puppet run. This
   # first stop records which were running, so the plan can warn at the end
   # about any that did not come back. A unit that fails to stop fails the plan,
-  # with the reason the script gives (Bolt's own message would only repeat the
-  # script).
+  # with the reason the script gives (Bolt's own message names only the
+  # command, not why it failed).
   $stop_app_services = peadm::app_db_secret_services().values.map |$svc| {
     [
       "if systemctl cat pe-${svc}.service >/dev/null 2>&1",
@@ -303,10 +303,13 @@ plan peadm::restore (
   # serialized into it.
   $app_services_stop_output = with(run_command($stop_app_services, $primary_target, '_catch_errors' => true).first) |$stop| {
     unless $stop.ok {
-      fail_plan(
-        "${stop_app_services_step} failed on ${primary_target.peadm::certname()}: ${peadm::result_output($stop, 600)}",
-        'peadm/app-service-stop-failed',
-      )
+      # lint:ignore:strict_indent
+      fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $stop['exit_code'] })
+        ${stop_app_services_step} failed on ${primary_target.peadm::certname()}: ${peadm::result_output($stop, 600)}. \
+        Nothing has been restored yet. Any of these services the output says were being stopped stay stopped; \
+        check them with 'systemctl status'.
+        |- MSG
+      # lint:endignore
     }
     $stop['stdout']
   }
@@ -475,10 +478,14 @@ plan peadm::restore (
   out::message("# ${restop_app_services_step}")
   with(run_command($stop_app_services, $primary_target, '_catch_errors' => true).first) |$restop| {
     unless $restop.ok {
-      fail_plan(
-        "${restop_app_services_step} failed on ${primary_target.peadm::certname()}: ${peadm::result_output($restop, 600)}",
-        'peadm/app-service-stop-failed',
-      )
+      # lint:ignore:strict_indent
+      fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $restop['exit_code'] })
+        ${restop_app_services_step} failed on ${primary_target.peadm::certname()}: ${peadm::result_output($restop, 600)}. \
+        The restore is incomplete: part of the backup has been restored, and the PE services the plan stopped \
+        are still stopped. Check the service with 'systemctl status', then see the notes on a failed restore \
+        in documentation/backup_restore.md.
+        |- MSG
+      # lint:endignore
     }
   }
 
@@ -719,10 +726,11 @@ plan peadm::restore (
       "systemctl is-active --quiet ${svc}.service || echo ${svc}"
     }.join('; ')
     # The check prints the services that are not running and always exits 0,
-    # so it fails only when Bolt could not run it (a connection failure).
+    # so it fails only when Bolt could not run it (for example a connection
+    # failure).
     with(run_command($check_app_services, $primary_target, '_catch_errors' => true).first) |$app_services_check| {
       if $app_services_check.ok {
-        $app_services_down = $app_services_check['stdout'].split(/\s+/).filter |$svc| { $svc in $app_services_were_active }
+        $app_services_down = String($app_services_check['stdout'].lest || { '' }).split(/\s+/).filter |$svc| { $svc in $app_services_were_active }
         unless $app_services_down.empty {
           # lint:ignore:strict_indent
           out::message(@("MSG"/L))
