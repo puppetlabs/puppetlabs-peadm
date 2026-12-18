@@ -284,8 +284,8 @@ plan peadm::restore (
   # example on a new primary in a migration) by the final Puppet run. This
   # first stop records which were running, so the plan can warn at the end
   # about any that did not come back. A unit that fails to stop fails the plan,
-  # with the reason the script gives (Bolt's own message names only the
-  # command, not why it failed).
+  # with the reason from the script's output, or Bolt's error when there is
+  # none (Bolt's own message names only the command, not why it failed).
   $stop_app_services = peadm::app_db_secret_services().values.map |$svc| {
     [
       "if systemctl cat pe-${svc}.service >/dev/null 2>&1",
@@ -305,7 +305,7 @@ plan peadm::restore (
     unless $stop.ok {
       # lint:ignore:strict_indent
       fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $stop['exit_code'] })
-        ${stop_app_services_step} failed on ${primary_target.peadm::certname()}: ${peadm::result_output($stop, 600)}. \
+        ${stop_app_services_step} failed on ${primary_target.peadm::certname()}: ${regsubst(peadm::result_output($stop, 600), /\.\z/, '')}. \
         Nothing has been restored yet. Fix the cause (if a service did not stop, 'systemctl status' on \
         ${primary_target.peadm::certname()} says why), then run the restore again; until then, the services this \
         step stopped before the failure stay stopped.
@@ -481,13 +481,12 @@ plan peadm::restore (
     unless $restop.ok {
       # lint:ignore:strict_indent
       fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $restop['exit_code'] })
-        ${restop_app_services_step} failed on ${primary_target.peadm::certname()}: ${peadm::result_output($restop, 600)}. \
-        The restore is incomplete and the PE services it stopped are still stopped. Depending on the restore type \
-        and options, the classification, the CA, code or configuration (which includes the console databases) may \
-        already have been restored, but no secret keys have been, nor the databases the plan restores itself. Fix \
-        the cause (if a service did not stop, 'systemctl status' says why), start the PE services again with \
-        'puppet infrastructure configure --no-recover' and then 'puppet agent -t' on ${primary_target.peadm::certname()}, \
-        and only then run the restore again: it needs them running to read the cluster configuration.
+        ${restop_app_services_step} failed on ${primary_target.peadm::certname()}: ${regsubst(peadm::result_output($restop, 600), /\.\z/, '')}. \
+        The restore is incomplete: the PE services it stopped are still stopped, and depending on the restore type \
+        and options part of the backup may already have been restored, but no secret keys yet. Fix the cause (if a \
+        service did not stop, 'systemctl status' says why), start the PE services again with 'puppet infrastructure \
+        configure --no-recover' and then 'puppet agent -t' on ${primary_target.peadm::certname()}, and only then \
+        run the restore again, as it uses the console and PuppetDB.
         |- MSG
       # lint:endignore
     }

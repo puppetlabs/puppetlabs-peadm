@@ -605,6 +605,20 @@ describe 'peadm::restore' do
       end
     end
 
+    context 'when the stop again before the keys are restored cannot run at all' do
+      it "fails the plan with Bolt's reason, as there is no output" do
+        fail_command(nth_stop: 2) { |targets| connection_error(targets) }
+        result = run_plan('peadm::restore', migration_params)
+        expect(result).not_to be_ok
+        expect(result.value.kind).to eq('peadm/app-service-stop-failed')
+        expect(result.value.details).to include('target' => 'primary', 'exit_code' => nil)
+        expect(result.value.msg).to start_with(
+          'Stopping the infra-assistant, patching and workflow services again before their keys are restored failed on primary: ' \
+          'Connection reset by peer. The restore is incomplete',
+        )
+      end
+    end
+
     context 'when one of the services fails to stop again before its keys are restored' do
       it 'fails the plan with the reason, before the app keys and databases are restored' do
         fail_command(nth_stop: 2) { |targets| failing_stop(targets) }
@@ -615,12 +629,11 @@ describe 'peadm::restore' do
         expect(result.value.msg).to eq(
           'Stopping the infra-assistant, patching and workflow services again before their keys are restored failed on primary: ' \
           'active: pe-workflow-service Stopping pe-workflow-service Could not stop pe-workflow-service. ' \
-          'The restore is incomplete and the PE services it stopped are still stopped. Depending on the restore type ' \
-          'and options, the classification, the CA, code or configuration (which includes the console databases) may ' \
-          'already have been restored, but no secret keys have been, nor the databases the plan restores itself. Fix ' \
-          "the cause (if a service did not stop, 'systemctl status' says why), start the PE services again with " \
-          "'puppet infrastructure configure --no-recover' and then 'puppet agent -t' on primary, " \
-          'and only then run the restore again: it needs them running to read the cluster configuration.',
+          'The restore is incomplete: the PE services it stopped are still stopped, and depending on the restore type ' \
+          'and options part of the backup may already have been restored, but no secret keys yet. Fix the cause (if a ' \
+          "service did not stop, 'systemctl status' says why), start the PE services again with 'puppet infrastructure " \
+          "configure --no-recover' and then 'puppet agent -t' on primary, and only then " \
+          'run the restore again, as it uses the console and PuppetDB.',
         )
         expect(call_log.count { |c| app_services_stop?(c) }).to eq(2)
         expect(secrets_command('workflow')).to be_nil
