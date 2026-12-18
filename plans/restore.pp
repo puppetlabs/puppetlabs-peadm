@@ -270,6 +270,55 @@ plan peadm::restore (
     $recovery_opts[$key] == true
   }
 
+  # infra-assistant, patching-service and workflow-service load their secret key
+  # only when they start. One left running while its keys or database are
+  # replaced would keep using a key that is no longer on disk: it would encrypt
+  # new data with that key and, after a custom or migration restore of its
+  # database, could not read the restored data. Stop the installed ones before
+  # anything is restored, for every restore type (puppet-backup's config scope
+  # restores the app databases on some PE builds), and again before their keys
+  # are restored (see below). They are started again, if enabled, so they load
+  # whatever keys are on disk by then: by `puppet-infrastructure configure
+  # --no-recover` below when the node's local configuration
+  # (conf.d/nodes/<certname>.conf) already enables them, and otherwise (for
+  # example on a new primary in a migration) by the final Puppet run. This
+  # first stop records which were running, so the plan can warn at the end
+  # about any that did not come back. A unit that fails to stop fails the plan,
+  # with the reason from the script's output, or Bolt's error when there is
+  # none (Bolt's own message names only the command, not why it failed).
+  $stop_app_services = peadm::app_db_secret_services().values.map |$svc| {
+    [
+      "if systemctl cat pe-${svc}.service >/dev/null 2>&1",
+      "then if systemctl is-active --quiet pe-${svc}.service; then echo 'active: pe-${svc}'; fi",
+      "echo 'Stopping pe-${svc}'",
+      "systemctl stop pe-${svc}.service || { echo 'Could not stop pe-${svc}' >&2; exit 1; }",
+      "else echo 'pe-${svc} is not installed, so it is not stopped'",
+      'fi',
+    ].join('; ')
+  }.join(' && ')
+  $stop_app_services_step = 'Stopping the infra-assistant, patching and workflow services'
+  out::message("# ${stop_app_services_step}")
+  # The results stay local to the lambdas here and below: apply() passes every
+  # plan variable to the catalog, and a failed result's Error can't be
+  # serialized into it.
+  $app_services_stop_output = with(run_command($stop_app_services, $primary_target, '_catch_errors' => true).first) |$stop| {
+    unless $stop.ok {
+      # lint:ignore:strict_indent
+      fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $stop['exit_code'] })
+        ${stop_app_services_step} failed on ${primary_target.peadm::certname()}: ${regsubst(peadm::result_output($stop, 600), /\.\z/, '')}. \
+        Nothing has been restored yet. Fix the cause (if a service did not stop, 'systemctl status' on \
+        ${primary_target.peadm::certname()} says why), then run the restore again. The services this step stopped \
+        before the failure (the 'Stopping' lines above) stay stopped until then, and the restore starts them again \
+        only if PE has them enabled.
+        |- MSG
+      # lint:endignore
+    }
+    $stop['stdout']
+  }
+  $app_services_were_active = String($app_services_stop_output.lest || { '' }).split("\n").filter |$line| {
+    $line =~ /^active: /
+  }.map |$line| { $line.regsubst(/^active: /, '').strip }
+
   if getvar('recovery_opts.classifier') {
     if $restore_type == 'migration' {
       out::message('# Migrating classification')
@@ -421,6 +470,29 @@ plan peadm::restore (
     systemctl stop pe-console-services pe-nginx pxp-agent pe-puppetserver \
                    pe-orchestration-services puppet pe-puppetdb
     | CMD
+
+  # Stop them again: the certs restore and the recovery restore above run
+  # `puppet-infrastructure configure`, which starts them if the node's local
+  # configuration enables them, with the keys still on disk then. None may run
+  # while its keys are replaced below. A unit that fails to stop fails the plan
+  # before any key is replaced.
+  $restop_app_services_step = "${stop_app_services_step} again before their keys are restored"
+  out::message("# ${restop_app_services_step}")
+  with(run_command($stop_app_services, $primary_target, '_catch_errors' => true).first) |$restop| {
+    unless $restop.ok {
+      # lint:ignore:strict_indent
+      fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $restop['exit_code'] })
+        ${restop_app_services_step} failed on ${primary_target.peadm::certname()}: ${regsubst(peadm::result_output($restop, 600), /\.\z/, '')}. \
+        The restore is incomplete: the PE services it stopped are still stopped, and depending on the restore type \
+        and options part of the backup may already have been restored, but the plan has not put back any service \
+        secret keys yet. Fix the cause (if a service did not stop, 'systemctl status' on \
+        ${primary_target.peadm::certname()} says why), start the PE services again with 'puppet infrastructure \
+        configure --no-recover' and then 'puppet agent -t' there, and only then run the restore again, as it uses \
+        the console and PuppetDB.
+        |- MSG
+      # lint:endignore
+    }
+  }
 
   # Restore secrets/keys.json if it exists
   out::message('# Restoring ldap secret key if it exists')
@@ -645,8 +717,45 @@ plan peadm::restore (
   # puppetdb startup, etc. all take real time beyond "systemd reports
   # started"). Without this wait, a caller that proceeds immediately (e.g.
   # peadm::migrate's add_replica/provision_replica call) can hit every PE
-  # service reporting "not running".
+  # service reporting "not running". (The infra-assistant, patching and
+  # workflow services stopped with them are started again, if enabled, by the
+  # `puppet-infrastructure configure` run above or by that puppet_runonce.)
   peadm::wait_until_service_ready('all', $primary_target)
+
+  # That wait does not cover the infra-assistant, patching and workflow
+  # services. Those that were running before the restore start again only if
+  # PE has them enabled, so warn about any that are not running now, for
+  # example one started by hand while its enable parameter is false.
+  unless $app_services_were_active.empty {
+    $check_app_services = $app_services_were_active.map |$svc| {
+      "systemctl is-active --quiet ${svc}.service || echo ${svc}"
+    }.join('; ')
+    # The check prints the services that are not running and always exits 0,
+    # so it fails only when Bolt could not run it (for example a connection
+    # failure).
+    with(run_command($check_app_services, $primary_target, '_catch_errors' => true).first) |$app_services_check| {
+      if $app_services_check.ok {
+        $app_services_down = String($app_services_check['stdout'].lest || { '' }).split(/\s+/).filter |$svc| { $svc in $app_services_were_active }
+        unless $app_services_down.empty {
+          # lint:ignore:strict_indent
+          out::message(@("MSG"/L))
+            Warning: these services were running before the restore and are not running now: ${app_services_down.join(', ')}. \
+            PE starts them only when they are enabled in its configuration. Enable them there, or start them with \
+            'systemctl start' on ${primary_target.peadm::certname()}.
+            |- MSG
+          # lint:endignore
+        }
+      } else {
+        # lint:ignore:strict_indent
+        out::message(@("MSG"/L))
+          Warning: could not check whether these services, which were running before the restore, are running now: \
+          ${app_services_were_active.join(', ')}. Check them with 'systemctl status' on ${primary_target.peadm::certname()}. \
+          The check failed: ${peadm::result_output($app_services_check, 600)}
+          |- MSG
+        # lint:endignore
+      }
+    }
+  }
 
   # The certs-scope restore re-issues this primary's certificate through the
   # filesystem CA (bumping $cadir/serial), but the database-backed CA restored
