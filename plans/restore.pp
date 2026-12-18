@@ -306,8 +306,8 @@ plan peadm::restore (
       # lint:ignore:strict_indent
       fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $stop['exit_code'] })
         ${stop_app_services_step} failed on ${primary_target.peadm::certname()}: ${peadm::result_output($stop, 600)}. \
-        Nothing has been restored yet. Any of these services the output says were being stopped stay stopped; \
-        check them with 'systemctl status'.
+        Nothing has been restored yet. Find out why with 'systemctl status' on ${primary_target.peadm::certname()}, \
+        then run the restore again; until then, the services this step stopped before the failure stay stopped.
         |- MSG
       # lint:endignore
     }
@@ -481,9 +481,12 @@ plan peadm::restore (
       # lint:ignore:strict_indent
       fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $restop['exit_code'] })
         ${restop_app_services_step} failed on ${primary_target.peadm::certname()}: ${peadm::result_output($restop, 600)}. \
-        The restore is incomplete: part of the backup has been restored, and the PE services the plan stopped \
-        are still stopped. Check the service with 'systemctl status', then see the notes on a failed restore \
-        in documentation/backup_restore.md.
+        The restore is incomplete and the PE services it stopped are still stopped. Depending on the restore type \
+        and options, the classification, the CA, code or configuration may already have been restored; the keys \
+        of these services and the remaining databases have not. Find out why with 'systemctl status' on \
+        ${primary_target.peadm::certname()}, then run the restore again, or start the services with \
+        'puppet infrastructure configure --no-recover' and then 'puppet agent -t' (see the restore options in \
+        documentation/backup_restore.md).
         |- MSG
       # lint:endignore
     }

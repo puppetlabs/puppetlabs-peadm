@@ -532,8 +532,8 @@ describe 'peadm::restore' do
         Bolt::Result.new(target, value: {
                            'stdout' => "active: pe-workflow-service\nStopping pe-workflow-service",
                            'stderr' => 'Could not stop pe-workflow-service',
-                           'exit_code' => 1,
-                           '_error' => { 'kind' => 'puppetlabs.tasks/command-error', 'msg' => 'The command failed with exit code 1', 'details' => {} },
+                           'exit_code' => 3,
+                           '_error' => { 'kind' => 'puppetlabs.tasks/command-error', 'msg' => 'The command failed with exit code 3', 'details' => {} },
                          })
       end)
     end
@@ -563,7 +563,7 @@ describe 'peadm::restore' do
           'Warning: could not check whether these services, which were running before the restore, are running now: ' \
           "pe-workflow-service. Check them with 'systemctl status' on primary. The check failed: Connection reset by peer",
         )
-        # what the plan said before this case was handled
+        # not the 'not running now' warning, which would be wrong when the check could not run
         expect_out_message.with_params(
           'Warning: these services were running before the restore and are not running now: pe-workflow-service. ' \
           'PE starts them only when they are enabled in its configuration. Enable them there, or start them with ' \
@@ -579,12 +579,12 @@ describe 'peadm::restore' do
         result = run_plan('peadm::restore', migration_params)
         expect(result).not_to be_ok
         expect(result.value.kind).to eq('peadm/app-service-stop-failed')
-        expect(result.value.details).to include('target' => 'primary', 'exit_code' => 1)
+        expect(result.value.details).to include('target' => 'primary', 'exit_code' => 3)
         expect(result.value.msg).to eq(
           'Stopping the infra-assistant, patching and workflow services failed on primary: ' \
           'active: pe-workflow-service Stopping pe-workflow-service Could not stop pe-workflow-service. ' \
-          'Nothing has been restored yet. Any of these services the output says were being stopped stay stopped; ' \
-          "check them with 'systemctl status'.",
+          "Nothing has been restored yet. Find out why with 'systemctl status' on primary, " \
+          'then run the restore again; until then, the services this step stopped before the failure stay stopped.',
         )
         expect(call_log.count { |c| app_services_stop?(c) }).to eq(1)
         expect(call_log.none? { |c| c.include?('systemctl stop pe-console-services') }).to be true
@@ -611,13 +611,15 @@ describe 'peadm::restore' do
         result = run_plan('peadm::restore', migration_params)
         expect(result).not_to be_ok
         expect(result.value.kind).to eq('peadm/app-service-stop-failed')
-        expect(result.value.details).to include('target' => 'primary', 'exit_code' => 1)
+        expect(result.value.details).to include('target' => 'primary', 'exit_code' => 3)
         expect(result.value.msg).to eq(
           'Stopping the infra-assistant, patching and workflow services again before their keys are restored failed on primary: ' \
           'active: pe-workflow-service Stopping pe-workflow-service Could not stop pe-workflow-service. ' \
-          'The restore is incomplete: part of the backup has been restored, and the PE services the plan stopped ' \
-          "are still stopped. Check the service with 'systemctl status', then see the notes on a failed restore " \
-          'in documentation/backup_restore.md.',
+          'The restore is incomplete and the PE services it stopped are still stopped. Depending on the restore type ' \
+          'and options, the classification, the CA, code or configuration may already have been restored; the keys ' \
+          "of these services and the remaining databases have not. Find out why with 'systemctl status' on " \
+          "primary, then run the restore again, or start the services with 'puppet infrastructure configure --no-recover' " \
+          "and then 'puppet agent -t' (see the restore options in documentation/backup_restore.md).",
         )
         expect(call_log.count { |c| app_services_stop?(c) }).to eq(2)
         expect(secrets_command('workflow')).to be_nil
