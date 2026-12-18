@@ -283,7 +283,9 @@ plan peadm::restore (
   # (conf.d/nodes/<certname>.conf) already enables them, and otherwise (for
   # example on a new primary in a migration) by the final Puppet run. This
   # first stop records which were running, so the plan can warn at the end
-  # about any that did not come back. A unit that fails to stop fails the plan.
+  # about any that did not come back. A unit that fails to stop fails the plan,
+  # with the reason the script gives (Bolt's own message would only repeat the
+  # script).
   $stop_app_services = peadm::app_db_secret_services().values.map |$svc| {
     [
       "if systemctl cat pe-${svc}.service >/dev/null 2>&1",
@@ -294,8 +296,20 @@ plan peadm::restore (
       'fi',
     ].join('; ')
   }.join(' && ')
-  out::message('# Stopping the infra-assistant, patching and workflow services')
-  $app_services_stop_output = run_command($stop_app_services, $primary_target).first['stdout']
+  $stop_app_services_step = 'Stopping the infra-assistant, patching and workflow services'
+  out::message("# ${stop_app_services_step}")
+  # The results stay local to the lambdas here and below: apply() passes every
+  # plan variable to the catalog, and a failed result's Error can't be
+  # serialized into it.
+  $app_services_stop_output = with(run_command($stop_app_services, $primary_target, '_catch_errors' => true).first) |$stop| {
+    unless $stop.ok {
+      fail_plan(
+        "${stop_app_services_step} failed on ${primary_target.peadm::certname()}: ${peadm::result_output($stop, 600)}",
+        'peadm/app-service-stop-failed',
+      )
+    }
+    $stop['stdout']
+  }
   $app_services_were_active = String($app_services_stop_output.lest || { '' }).split("\n").filter |$line| {
     $line =~ /^active: /
   }.map |$line| { $line.regsubst(/^active: /, '').strip }
@@ -457,8 +471,16 @@ plan peadm::restore (
   # configuration enables them, with the keys still on disk then. None may run
   # while its keys are replaced below. A unit that fails to stop fails the plan
   # before any key is replaced.
-  out::message('# Stopping the infra-assistant, patching and workflow services again before their keys are restored')
-  run_command($stop_app_services, $primary_target)
+  $restop_app_services_step = "${stop_app_services_step} again before their keys are restored"
+  out::message("# ${restop_app_services_step}")
+  with(run_command($stop_app_services, $primary_target, '_catch_errors' => true).first) |$restop| {
+    unless $restop.ok {
+      fail_plan(
+        "${restop_app_services_step} failed on ${primary_target.peadm::certname()}: ${peadm::result_output($restop, 600)}",
+        'peadm/app-service-stop-failed',
+      )
+    }
+  }
 
   # Restore secrets/keys.json if it exists
   out::message('# Restoring ldap secret key if it exists')
@@ -696,19 +718,29 @@ plan peadm::restore (
     $check_app_services = $app_services_were_active.map |$svc| {
       "systemctl is-active --quiet ${svc}.service || echo ${svc}"
     }.join('; ')
-    $app_services_check = run_command($check_app_services, $primary_target, '_catch_errors' => true).first
-    $app_services_down = $app_services_check.ok ? {
-      true    => $app_services_check['stdout'].split(/\s+/).filter |$svc| { $svc in $app_services_were_active },
-      default => $app_services_were_active,
-    }
-    unless $app_services_down.empty {
-      # lint:ignore:strict_indent
-      out::message(@("MSG"/L))
-        Warning: these services were running before the restore and are not running now: ${app_services_down.join(', ')}. \
-        PE starts them only when they are enabled in its configuration. Enable them there, or start them with \
-        'systemctl start' on ${primary_target.peadm::certname()}.
-        |- MSG
-      # lint:endignore
+    # The check prints the services that are not running and always exits 0,
+    # so it fails only when Bolt could not run it (a connection failure).
+    with(run_command($check_app_services, $primary_target, '_catch_errors' => true).first) |$app_services_check| {
+      if $app_services_check.ok {
+        $app_services_down = $app_services_check['stdout'].split(/\s+/).filter |$svc| { $svc in $app_services_were_active }
+        unless $app_services_down.empty {
+          # lint:ignore:strict_indent
+          out::message(@("MSG"/L))
+            Warning: these services were running before the restore and are not running now: ${app_services_down.join(', ')}. \
+            PE starts them only when they are enabled in its configuration. Enable them there, or start them with \
+            'systemctl start' on ${primary_target.peadm::certname()}.
+            |- MSG
+          # lint:endignore
+        }
+      } else {
+        # lint:ignore:strict_indent
+        out::message(@("MSG"/L))
+          Warning: could not check whether these services, which were running before the restore, are running now: \
+          ${app_services_were_active.join(', ')}. Check them with 'systemctl status' on ${primary_target.peadm::certname()}. \
+          The check failed: ${peadm::result_output($app_services_check, 600)}
+          |- MSG
+        # lint:endignore
+      }
     }
   }
 

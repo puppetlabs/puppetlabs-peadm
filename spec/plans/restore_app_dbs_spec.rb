@@ -515,24 +515,88 @@ describe 'peadm::restore' do
       end
     end
 
-    context 'when one of the services fails to stop' do
-      it 'fails the plan before any key or database is restored' do
+    context 'when the check at the end cannot run' do
+      let(:app_services_active) { ['pe-workflow-service'] }
+
+      it 'says the check failed and why, instead of claiming the services are not running' do
+        allow_any_command.return do |targets:, command:, **|
+          call_log << command
+          value = if command.include?('systemctl is-active --quiet') && !app_services_stop?(command)
+                    { '_error' => { 'kind' => 'puppetlabs.tasks/connect-error', 'msg' => 'Connection reset by peer', 'details' => {} } }
+                  elsif app_services_stop?(command)
+                    { 'stdout' => "active: pe-workflow-service\nStopping pe-workflow-service" }
+                  elsif command.include?('pe-ca.dump.d')
+                    { 'stdout' => 'skip' }
+                  else
+                    { 'stdout' => '' }
+                  end
+          Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: value) })
+        end
+        expect_out_message.with_params(
+          'Warning: could not check whether these services, which were running before the restore, are running now: ' \
+          "pe-workflow-service. Check them with 'systemctl status' on primary. The check failed: Connection reset by peer",
+        )
+        expect_out_message.with_params(a_string_including('are not running now')).not_be_called
+        expect(run_plan('peadm::restore', migration_params)).to be_ok
+      end
+    end
+
+    # A failed stop is a command error whose reason is in the script's stderr.
+    def failing_stop(targets)
+      Bolt::ResultSet.new(targets.map do |target|
+        Bolt::Result.new(target, value: {
+                           'stdout' => "active: pe-workflow-service\nStopping pe-workflow-service",
+                           'stderr' => 'Could not stop pe-workflow-service',
+                           'exit_code' => 1,
+                           '_error' => { 'kind' => 'puppetlabs.tasks/command-error', 'msg' => 'The command failed with exit code 1', 'details' => {} },
+                         })
+      end)
+    end
+
+    def ok_result(targets, stdout = '')
+      Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'stdout' => stdout }) })
+    end
+
+    context 'when one of the services fails to stop before anything is restored' do
+      it 'fails the plan with the reason, before any key or database is restored' do
+        allow_any_command.return do |targets:, command:, **|
+          call_log << command
+          app_services_stop?(command) ? failing_stop(targets) : ok_result(targets)
+        end
+        result = run_plan('peadm::restore', migration_params)
+        expect(result).not_to be_ok
+        expect(result.value.kind).to eq('peadm/app-service-stop-failed')
+        expect(result.value.msg).to eq(
+          'Stopping the infra-assistant, patching and workflow services failed on primary: ' \
+          'active: pe-workflow-service Stopping pe-workflow-service Could not stop pe-workflow-service',
+        )
+        expect(call_log.count { |c| app_services_stop?(c) }).to eq(1)
+        expect(call_log.none? { |c| c.include?('systemctl stop pe-console-services') }).to be true
+        expect(call_log.none? { |c| c.include?("#{recovery_dir}/workflow/secrets") }).to be true
+        expect(call_log.none? { |c| c.include?('pg_restore') }).to be true
+      end
+    end
+
+    context 'when one of the services fails to stop again before its keys are restored' do
+      it 'fails the plan with the reason, before any key or database is restored' do
+        stops = 0
         allow_any_command.return do |targets:, command:, **|
           call_log << command
           if app_services_stop?(command)
-            Bolt::ResultSet.new(targets.map do |target|
-              Bolt::Result.new(target, value: { '_error' => { 'kind' => 'puppetlabs.tasks/command-error', 'msg' => 'The command failed with exit code 5', 'details' => {} } })
-            end)
+            stops += 1
+            (stops == 2) ? failing_stop(targets) : ok_result(targets)
           else
-            Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: { 'stdout' => '' }) })
+            ok_result(targets, command.include?('pe-ca.dump.d') ? 'skip' : '')
           end
         end
         result = run_plan('peadm::restore', migration_params)
         expect(result).not_to be_ok
-        # the plan fails on the stop command itself, not on something earlier
-        expect(result.value.msg).to include('systemctl stop pe-workflow-service.service')
-        expect(result.value.msg).to include('failed on 1 target')
-        expect(call_log.any? { |c| app_services_stop?(c) }).to be true
+        expect(result.value.kind).to eq('peadm/app-service-stop-failed')
+        expect(result.value.msg).to eq(
+          'Stopping the infra-assistant, patching and workflow services again before their keys are restored failed on primary: ' \
+          'active: pe-workflow-service Stopping pe-workflow-service Could not stop pe-workflow-service',
+        )
+        expect(stops).to eq(2)
         expect(call_log.none? { |c| c.include?("#{recovery_dir}/workflow/secrets") }).to be true
         expect(call_log.none? { |c| c.include?('pg_restore') }).to be true
       end
