@@ -583,8 +583,8 @@ describe 'peadm::restore' do
         expect(result.value.msg).to eq(
           'Stopping the infra-assistant, patching and workflow services failed on primary: ' \
           'active: pe-workflow-service Stopping pe-workflow-service Could not stop pe-workflow-service. ' \
-          "Nothing has been restored yet. Find out why with 'systemctl status' on primary, " \
-          'then run the restore again; until then, the services this step stopped before the failure stay stopped.',
+          "Nothing has been restored yet. Fix the cause (if a service did not stop, 'systemctl status' on " \
+          'primary says why), then run the restore again; until then, the services this step stopped before the failure stay stopped.',
         )
         expect(call_log.count { |c| app_services_stop?(c) }).to eq(1)
         expect(call_log.none? { |c| c.include?('systemctl stop pe-console-services') }).to be true
@@ -616,10 +616,11 @@ describe 'peadm::restore' do
           'Stopping the infra-assistant, patching and workflow services again before their keys are restored failed on primary: ' \
           'active: pe-workflow-service Stopping pe-workflow-service Could not stop pe-workflow-service. ' \
           'The restore is incomplete and the PE services it stopped are still stopped. Depending on the restore type ' \
-          'and options, the classification, the CA, code or configuration may already have been restored; the keys ' \
-          "of these services and the remaining databases have not. Find out why with 'systemctl status' on " \
-          "primary, then run the restore again, or start the services with 'puppet infrastructure configure --no-recover' " \
-          "and then 'puppet agent -t' (see the restore options in documentation/backup_restore.md).",
+          'and options, the classification, the CA, code or configuration (which includes the console databases) may ' \
+          'already have been restored, but no secret keys have been, nor the databases the plan restores itself. Fix ' \
+          "the cause (if a service did not stop, 'systemctl status' says why), start the PE services again with " \
+          "'puppet infrastructure configure --no-recover' and then 'puppet agent -t' on primary, " \
+          'and only then run the restore again: it needs them running to read the cluster configuration.',
         )
         expect(call_log.count { |c| app_services_stop?(c) }).to eq(2)
         expect(secrets_command('workflow')).to be_nil

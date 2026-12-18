@@ -306,8 +306,9 @@ plan peadm::restore (
       # lint:ignore:strict_indent
       fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $stop['exit_code'] })
         ${stop_app_services_step} failed on ${primary_target.peadm::certname()}: ${peadm::result_output($stop, 600)}. \
-        Nothing has been restored yet. Find out why with 'systemctl status' on ${primary_target.peadm::certname()}, \
-        then run the restore again; until then, the services this step stopped before the failure stay stopped.
+        Nothing has been restored yet. Fix the cause (if a service did not stop, 'systemctl status' on \
+        ${primary_target.peadm::certname()} says why), then run the restore again; until then, the services this \
+        step stopped before the failure stay stopped.
         |- MSG
       # lint:endignore
     }
@@ -482,11 +483,11 @@ plan peadm::restore (
       fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $restop['exit_code'] })
         ${restop_app_services_step} failed on ${primary_target.peadm::certname()}: ${peadm::result_output($restop, 600)}. \
         The restore is incomplete and the PE services it stopped are still stopped. Depending on the restore type \
-        and options, the classification, the CA, code or configuration may already have been restored; the keys \
-        of these services and the remaining databases have not. Find out why with 'systemctl status' on \
-        ${primary_target.peadm::certname()}, then run the restore again, or start the services with \
-        'puppet infrastructure configure --no-recover' and then 'puppet agent -t' (see the restore options in \
-        documentation/backup_restore.md).
+        and options, the classification, the CA, code or configuration (which includes the console databases) may \
+        already have been restored, but no secret keys have been, nor the databases the plan restores itself. Fix \
+        the cause (if a service did not stop, 'systemctl status' says why), start the PE services again with \
+        'puppet infrastructure configure --no-recover' and then 'puppet agent -t' on ${primary_target.peadm::certname()}, \
+        and only then run the restore again: it needs them running to read the cluster configuration.
         |- MSG
       # lint:endignore
     }
