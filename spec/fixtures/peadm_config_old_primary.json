@@ -1,0 +1,3 @@
+{
+  "params": { "primary_host": "old-primary", "replica_host": "old-replica" }
+}
