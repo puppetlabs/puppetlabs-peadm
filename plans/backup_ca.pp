@@ -39,14 +39,24 @@ plan peadm::backup_ca(
   # mistaken for a directory pe-postgres can't reach. If even `true` can't run
   # as pe-postgres, the check is skipped with a warning rather than blocking a
   # backup that may work; a failed backup removes its folder below.
-  # (PE-49202)
+  # The check always ends with an echo, so it fails only when it cannot run at
+  # all (for example the connection fails); then fail with the reason, before
+  # anything is created. (PE-49202)
   if $ca_backend == 'database' {
-    $access = run_command(@("CMD"/L), $target).first['stdout'].strip
+    $access = with(run_command(@("CMD"/L), $target, '_catch_errors' => true).first) |$check| {
       if [ ! -d ${shellquote($output_directory)} ]; then echo missing; \
       elif ! id pe-postgres >/dev/null 2>&1; then echo nouser; \
       elif ! runuser -u pe-postgres -- true >/dev/null 2>&1; then echo cannot-run; \
       elif runuser -u pe-postgres -- test -x ${shellquote($output_directory)}; then echo ok; else echo denied; fi
       | CMD
+      unless $check.ok {
+        fail_plan(
+          "Could not check whether pe-postgres can traverse ${output_directory} on ${target}: ${peadm::result_output($check, 600)}",
+          'peadm/backup-directory-check-failed',
+        )
+      }
+      String($check['stdout']).strip
+    }
     case $access {
       'ok', 'missing', 'nouser': {}
       'cannot-run': {
@@ -105,7 +115,8 @@ plan peadm::backup_ca(
   if $outcome =~ Error {
     $removed = run_command("rm -rf ${shellquote($backup_directory)}", $target, '_catch_errors' => true)
     unless $removed.ok {
-      out::message("Warning: could not remove ${backup_directory} on ${target} (${removed.first.error.message}); remove it by hand")
+      # Bolt's error message only gives the exit code; rm's output says why.
+      out::message("Warning: could not remove ${backup_directory} on ${target} (${peadm::result_output($removed.first, 600)}); remove it by hand")
     }
     fail_plan($outcome)
   }

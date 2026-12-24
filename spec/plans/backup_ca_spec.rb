@@ -18,15 +18,16 @@ describe 'peadm::backup_ca' do
 
   # Runs the plan with the CA backend check answering `backend`, and returns
   # the plan result and every command run, in order. A command containing
-  # `fail_on` returns an error instead.
+  # `fail_on` returns an error instead, with `fail_stderr` as its stderr.
   # The traversal check (PE-49202) answers `access`.
-  def run_with_ca_backend(backend, plan_params = params, fail_on: nil, access: 'ok')
+  def run_with_ca_backend(backend, plan_params = params, fail_on: nil, access: 'ok', fail_stderr: '')
     call_log = []
     allow_any_command.return do |targets:, command:, **|
       call_log << command
       results = targets.map do |target|
         if Array(fail_on).any? { |f| command.include?(f) }
-          Bolt::Result.new(target, error: { 'msg' => 'failed', 'kind' => 'peadm/test-failure' })
+          Bolt::Result.new(target, value: { 'stdout' => '', 'stderr' => fail_stderr },
+                                   error: { 'msg' => 'failed', 'kind' => 'peadm/test-failure' })
         else
           stdout = if command.include?('database-storage-service')
                      "#{backend}\n"
@@ -145,6 +146,16 @@ describe 'peadm::backup_ca' do
     expect(call_log.last).to eq(cleanup)
   end
 
+  # Bolt's error message for a failed command only gives the exit code; the
+  # operator needs rm's own reason to clean up by hand.
+  it "includes rm's output in the warning when removing the backup folder fails" do
+    busy = "rm: cannot remove '#{backup_dir}': Device or resource busy"
+    expect_out_message.with_params("Warning: could not remove #{backup_dir} on myserver.example.com (#{busy}); remove it by hand")
+    result, = run_with_ca_backend('database', fail_on: ['puppet-backup create', 'rm -rf'], fail_stderr: "#{busy}\n")
+    expect(result).not_to be_ok
+    expect(result.value.msg).to include('puppet-backup create')
+  end
+
   it 'removes nothing when the backup succeeds' do
     result, call_log = run_with_ca_backend('database')
     expect(result).to be_ok
@@ -226,6 +237,17 @@ describe 'peadm::backup_ca' do
       expect(result).not_to be_ok
       expect(result.value.kind).to eq('peadm/backup-directory-check-failed')
       expect(call_log.none? { |c| c.start_with?('mkdir') }).to be true
+    end
+
+    # A check that cannot run at all (connection refused, timeout) must fail
+    # with the plan's own message, before anything is created.
+    it 'fails with a clear error, creating nothing, when the check cannot run' do
+      result, call_log = run_with_ca_backend('database', fail_on: 'runuser -u pe-postgres -- test -x')
+      expect(result).not_to be_ok
+      expect(result.value.kind).to eq('peadm/backup-directory-check-failed')
+      expect(result.value.msg).to eq('Could not check whether pe-postgres can traverse /tmp on myserver.example.com: failed')
+      expect(call_log.none? { |c| c.start_with?('mkdir') }).to be true
+      expect(call_log).not_to include(ca_export)
     end
 
     it 'is skipped for a filesystem-backed CA' do
