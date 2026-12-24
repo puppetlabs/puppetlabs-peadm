@@ -255,6 +255,8 @@ describe TransformClassificationGroups do
       expect(e.message).not_to include('then retry')
       expect(e.message).to include('take a new backup (peadm::backup backup_type=migration)')
       expect(e.message).to include("purge the old infrastructure nodes ('puppet node purge' on the new primary)")
+      # migrate runs Puppet on the new primary straight after the purge (PE-48756).
+      expect(e.message).to include("then run 'puppet agent -t' on the new primary")
       expect(e.message).to include('copy it to the new primary')
       # peadm::restore re-extracts the tarball, so editing the extracted file can't work.
       expect(e.message).not_to include('edit ')

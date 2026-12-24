@@ -1,7 +1,9 @@
 # @summary Restore puppet primary configuration
 #
 # @param targets This should be the primary puppetserver for the puppet cluster
-# @param restore_type Choose from `recovery`, `recovery-db`, `custom` and `migration`
+# @param restore_type Choose from `recovery`, `recovery-db`, `custom` and `migration`.
+#   `migration` restores onto a new primary: the plan fails if the cluster configuration does not name the target (its certname) as the primary,
+#   or names it by a name Bolt does not resolve to the target.
 # @param restore A hash of custom restore options. With `restore_type=custom` the options you leave out default to the values of the peadm::recovery_opts_all() function
 #   (everything on); `recovery` and `migration` ignore it and use peadm::recovery_opts_default() or peadm::migration_opts_default(), and `recovery-db` restores only puppetdb
 # @param input_file The file containing the backup to restore from
@@ -71,6 +73,65 @@ plan peadm::restore (
   $error = getvar('cluster.error')
   if $error {
     fail_plan($error)
+  }
+
+  # A migration restore runs on a new primary, but the later steps run on the
+  # hosts the cluster configuration names, reaching the primary by its name
+  # there. A configuration loaded from the backup (when peadm::get_peadm_config
+  # fails on the target or returns no cluster parameters) normally names the
+  # old primary, and a stale one on the target can name another host. Before
+  # anything runs on the configured primary, refuse a configuration whose
+  # primary is not the target's certname (its certname var, or its name) or is
+  # a name Bolt does not resolve to the target. Only the primary is checked:
+  # the other hosts the configuration names are used as they are. The other
+  # restore types are expected to restore onto the primary the backup was taken
+  # from, which is what the fallback is for. (PE-48713)
+  if $restore_type == 'migration' {
+    $migration_target = get_target($targets)
+    $target_certname = $migration_target.peadm::certname()
+    $config_primary = getvar('cluster.params.primary_host')
+    $names_target = $config_primary == $target_certname
+    unless $names_target and peadm::reaches_as($config_primary, $migration_target) {
+      if $cluster_from_backup {
+        $config_failure = peadm::sanitize_log_text(
+          pick(getvar('_cluster._error.msg'), getvar('_cluster.error'), getvar('_cluster._output'), 'it returned no cluster parameters'),
+          300,
+        )
+        $config_text = "loaded from the backup, because peadm::get_peadm_config did not return one from ${target_certname} (${config_failure}),"
+        $config_origin = 'backup'
+      } else {
+        $config_text = "read from ${target_certname}"
+        $config_origin = 'target'
+      }
+      # In the names-target case, the spelling the configuration uses is the one Bolt must find.
+      $fix_name = $names_target ? {
+        true    => $config_primary,
+        default => $target_certname,
+      }
+      $inventory_fix = "${peadm::inventory_name_fix($fix_name)} With peadm::migrate, pass that target as new_primary_host."
+      if $names_target {
+        $mismatch_text = "names ${config_primary} as the primary, which matches the target's certname ${target_certname}, but Bolt does not reach ${config_primary} as the target ${migration_target.name}."
+        $remedy = $inventory_fix
+      } else {
+        $mismatch_text = "names ${pick($config_primary, 'no host')} as the primary, not the target ${target_certname}."
+        # Read from the target, the configuration names the target's real PE
+        # certname, so a wrong certname var in the inventory is a likely cause.
+        $certname_var_hint = $cluster_from_backup ? {
+          true    => '',
+          default => " If ${pick($config_primary, 'no host')} is the target's PE certname, correct the target's certname var in the inventory instead.",
+        }
+        $remedy = "Make sure the target is a working primary (installed with peadm::install, or converted with peadm::convert) whose peadm::get_peadm_config names it as the primary.${certname_var_hint} ${inventory_fix}"
+      }
+# lint:ignore:strict_indent
+      fail_plan(@("MSG"/L), 'peadm/migration-target-mismatch', { 'config_primary' => $config_primary, 'target' => $migration_target.name, 'certname' => $target_certname, 'config_source' => $config_origin })
+        restore_type=migration: the cluster configuration ${config_text} ${mismatch_text} \
+        The restore stopped before it ran anything on another host. \
+        The backup ${input_file} and its unpacked copy ${recovery_directory} on ${migration_target.name} hold PE secrets; \
+        delete them if you do not run the restore again. \
+        ${remedy}
+        |- MSG
+# lint:endignore
+    }
   }
 
   $arch = peadm::assert_supported_architecture(
@@ -209,6 +270,55 @@ plan peadm::restore (
     $recovery_opts[$key] == true
   }
 
+  # infra-assistant, patching-service and workflow-service load their secret key
+  # only when they start. One left running while its keys or database are
+  # replaced would keep using a key that is no longer on disk: it would encrypt
+  # new data with that key and, after a custom or migration restore of its
+  # database, could not read the restored data. Stop the installed ones before
+  # anything is restored, for every restore type (puppet-backup's config scope
+  # restores the app databases on some PE builds), and again before their keys
+  # are restored (see below). They are started again, if enabled, so they load
+  # whatever keys are on disk by then: by `puppet-infrastructure configure
+  # --no-recover` below when the node's local configuration
+  # (conf.d/nodes/<certname>.conf) already enables them, and otherwise (for
+  # example on a new primary in a migration) by the final Puppet run. This
+  # first stop records which were running, so the plan can warn at the end
+  # about any that did not come back. A unit that fails to stop fails the plan,
+  # with the reason from the script's output, or Bolt's error when there is
+  # none (Bolt's own message names only the command, not why it failed).
+  $stop_app_services = peadm::app_db_secret_services().values.map |$svc| {
+    [
+      "if systemctl cat pe-${svc}.service >/dev/null 2>&1",
+      "then if systemctl is-active --quiet pe-${svc}.service; then echo 'active: pe-${svc}'; fi",
+      "echo 'Stopping pe-${svc}'",
+      "systemctl stop pe-${svc}.service || { echo 'Could not stop pe-${svc}' >&2; exit 1; }",
+      "else echo 'pe-${svc} is not installed, so it is not stopped'",
+      'fi',
+    ].join('; ')
+  }.join(' && ')
+  $stop_app_services_step = 'Stopping the infra-assistant, patching and workflow services'
+  out::message("# ${stop_app_services_step}")
+  # The results stay local to the lambdas here and below: apply() passes every
+  # plan variable to the catalog, and a failed result's Error can't be
+  # serialized into it.
+  $app_services_stop_output = with(run_command($stop_app_services, $primary_target, '_catch_errors' => true).first) |$stop| {
+    unless $stop.ok {
+      # lint:ignore:strict_indent
+      fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $stop['exit_code'] })
+        ${stop_app_services_step} failed on ${primary_target.peadm::certname()}: ${regsubst(peadm::result_output($stop, 600), /\.\z/, '')}. \
+        Nothing has been restored yet. Fix the cause (if a service did not stop, 'systemctl status' on \
+        ${primary_target.peadm::certname()} says why), then run the restore again. The services this step stopped \
+        before the failure (the 'Stopping' lines above) stay stopped until then, and the restore starts them again \
+        only if PE has them enabled.
+        |- MSG
+      # lint:endignore
+    }
+    $stop['stdout']
+  }
+  $app_services_were_active = String($app_services_stop_output.lest || { '' }).split("\n").filter |$line| {
+    $line =~ /^active: /
+  }.map |$line| { $line.regsubst(/^active: /, '').strip }
+
   if getvar('recovery_opts.classifier') {
     if $restore_type == 'migration' {
       out::message('# Migrating classification')
@@ -306,81 +416,15 @@ plan peadm::restore (
           ${shellquote($recovery_directory)}/ca/pe_backup-*tgz
         | CMD
         unless $certs_restore.ok {
-          # Bolt's error message is only "The command failed with exit code N";
-          # the reason is in puppet-backup's own output. Make it a single valid
-          # UTF-8 line without colour codes, so it can be matched and reported.
-          $certs_restore_output = regsubst(peadm::sanitize_log_text(
-            "${certs_restore.first.value['stdout']} ${certs_restore.first.value['stderr']}", 1048576
-          ), /\e\[[0-9;]*m/, '', 'G').strip
-          $certs_restore_detail = $certs_restore_output.length > 600 ? {
-            true    => "...${certs_restore_output[-600, 600]}",
-            default => $certs_restore_output,
-          }
-
-          # From puppetserver-ca 2.8.9 (PE 2025.12.2 / 2026.0.2), `puppetserver ca
-          # generate --ca-client` on a database-backed CA signs through the CA
-          # database with psql (sslmode=verify-full, sslrootcert=ssl/certs/ca.pem).
-          # The certs restore's last step, `puppet-infrastructure configure`, uses
-          # it to issue this primary's host certificate after it has already put
-          # the backup's CA on disk, while PostgreSQL still presents this host's
-          # certificate from the CA being replaced (a restore onto a new primary).
-          # The TLS check fails and no host certificate is issued. puppet-backup's
-          # own pre-checks refuse a database-CA backup unless bootstrap.cfg names
-          # the database service, so that can't be changed beforehand. Instead,
-          # re-run that last step with the database CA storage service commented
-          # out of bootstrap.cfg: the host certificate is then signed from the
-          # restored CA files, as before 2.8.9. puppet-backup leaves the agent
-          # disabled when it fails, so enable it first.
-          #
-          # That configure run (and the `configure --no-recover` below) writes
-          # bootstrap.cfg for the filesystem backend, because the database
-          # backend setting isn't in user_data.conf yet. The puppet_runonce below
-          # applies the classification's ca_storage_backend and puts it back on
-          # the database backend, and the `ca storage --import` after it records
-          # the new certificate in the CA database. If any step of the script
-          # fails, bootstrap.cfg is put back as it was, so a re-run still
-          # detects the database CA.
-          #
-          # TODO PE-48630: remove once puppetserver-ca can sign offline during a
-          # restore onto a host whose PostgreSQL certificate is from another CA.
-          if $ca_restore_check == 'restore' and $certs_restore_output =~ /Cannot sign offline with the CA database's signer/ {
-            out::message('# The certs restore could not sign through the CA database; configuring again with the restored CA files')
-            out::message("puppet-backup reported: ${certs_restore_detail}")
-            run_command(@("CMD"/L$), $primary_target)
-              set -eu
-              bootstrap=/etc/puppetlabs/puppetserver/bootstrap.cfg
-              /opt/puppetlabs/bin/puppet agent --enable
-              cp -p "\$bootstrap" "\$bootstrap.peadm-restore"
-              # Any failure from here on puts bootstrap.cfg back as it was.
-              trap 'mv -f "\$bootstrap.peadm-restore" "\$bootstrap"; echo "\$bootstrap was put back" >&2' EXIT
-              sed -i 's|^\([[:space:]]*puppetlabs\.services\.ca\.database-storage-service/\)|# peadm-restore: \1|' "\$bootstrap"
-              if ! grep -q '^# peadm-restore: ' "\$bootstrap"; then
-                echo "Could not comment the database CA storage service out of \$bootstrap" >&2
-                exit 1
-              fi
-              rc=0
-              /opt/puppetlabs/bin/puppet-infrastructure configure \
-                --detailed-exitcodes --no-noop --no-recover \
-                --pe-environment "\$(/opt/puppetlabs/bin/puppet config print environment)" || rc=\$?
-              if [ "\$rc" -ne 0 ] && [ "\$rc" -ne 2 ]; then
-                echo "puppet-infrastructure configure exited \$rc" >&2
-                exit "\$rc"
-              fi
-              hostcert="\$(/opt/puppetlabs/bin/puppet config print hostcert)"
-              if [ ! -s "\$hostcert" ]; then
-                echo "puppet-infrastructure configure succeeded but issued no host certificate (\$hostcert)" >&2
-                exit 1
-              fi
-              trap - EXIT
-              rm -f "\$bootstrap.peadm-restore"
-              | CMD
-          } else {
-            fail_plan(
-              "Restoring the ca and ssl certificates failed on ${primary_target.peadm::certname()}: ${certs_restore_detail}",
-              $certs_restore.first.error.kind,
-              { 'exit_code' => $certs_restore.first.value['exit_code'] },
-            )
-          }
+          # Recovers from the CA database signer failure (PE-48630), or fails
+          # the plan, with puppet-backup's output or, when configuring again
+          # fails, with peadm/ca-recovery-failed. A recovery is completed
+          # by the puppet_runonce and `ca storage --import` at the end of this
+          # plan.
+          run_plan('peadm::util::recover_certs_restore',
+            certs_restore => $certs_restore,
+            ca_database   => $ca_restore_check == 'restore',
+          )
         }
       }
     }
@@ -426,6 +470,29 @@ plan peadm::restore (
     systemctl stop pe-console-services pe-nginx pxp-agent pe-puppetserver \
                    pe-orchestration-services puppet pe-puppetdb
     | CMD
+
+  # Stop them again: the certs restore and the recovery restore above run
+  # `puppet-infrastructure configure`, which starts them if the node's local
+  # configuration enables them, with the keys still on disk then. None may run
+  # while its keys are replaced below. A unit that fails to stop fails the plan
+  # before any key is replaced.
+  $restop_app_services_step = "${stop_app_services_step} again before their keys are restored"
+  out::message("# ${restop_app_services_step}")
+  with(run_command($stop_app_services, $primary_target, '_catch_errors' => true).first) |$restop| {
+    unless $restop.ok {
+      # lint:ignore:strict_indent
+      fail_plan(@("MSG"/L), 'peadm/app-service-stop-failed', { 'target' => $primary_target.peadm::certname(), 'exit_code' => $restop['exit_code'] })
+        ${restop_app_services_step} failed on ${primary_target.peadm::certname()}: ${regsubst(peadm::result_output($restop, 600), /\.\z/, '')}. \
+        The restore is incomplete: the PE services it stopped are still stopped, and depending on the restore type \
+        and options part of the backup may already have been restored, but the plan has not put back any service \
+        secret keys yet. Fix the cause (if a service did not stop, 'systemctl status' on \
+        ${primary_target.peadm::certname()} says why), start the PE services again with 'puppet infrastructure \
+        configure --no-recover' and then 'puppet agent -t' there, and only then run the restore again, as it uses \
+        the console and PuppetDB.
+        |- MSG
+      # lint:endignore
+    }
+  }
 
   # Restore secrets/keys.json if it exists
   out::message('# Restoring ldap secret key if it exists')
@@ -650,8 +717,45 @@ plan peadm::restore (
   # puppetdb startup, etc. all take real time beyond "systemd reports
   # started"). Without this wait, a caller that proceeds immediately (e.g.
   # peadm::migrate's add_replica/provision_replica call) can hit every PE
-  # service reporting "not running".
+  # service reporting "not running". (The infra-assistant, patching and
+  # workflow services stopped with them are started again, if enabled, by the
+  # `puppet-infrastructure configure` run above or by that puppet_runonce.)
   peadm::wait_until_service_ready('all', $primary_target)
+
+  # That wait does not cover the infra-assistant, patching and workflow
+  # services. Those that were running before the restore start again only if
+  # PE has them enabled, so warn about any that are not running now, for
+  # example one started by hand while its enable parameter is false.
+  unless $app_services_were_active.empty {
+    $check_app_services = $app_services_were_active.map |$svc| {
+      "systemctl is-active --quiet ${svc}.service || echo ${svc}"
+    }.join('; ')
+    # The check prints the services that are not running and always exits 0,
+    # so it fails only when Bolt could not run it (for example a connection
+    # failure).
+    with(run_command($check_app_services, $primary_target, '_catch_errors' => true).first) |$app_services_check| {
+      if $app_services_check.ok {
+        $app_services_down = String($app_services_check['stdout'].lest || { '' }).split(/\s+/).filter |$svc| { $svc in $app_services_were_active }
+        unless $app_services_down.empty {
+          # lint:ignore:strict_indent
+          out::message(@("MSG"/L))
+            Warning: these services were running before the restore and are not running now: ${app_services_down.join(', ')}. \
+            PE starts them only when they are enabled in its configuration. Enable them there, or start them with \
+            'systemctl start' on ${primary_target.peadm::certname()}.
+            |- MSG
+          # lint:endignore
+        }
+      } else {
+        # lint:ignore:strict_indent
+        out::message(@("MSG"/L))
+          Warning: could not check whether these services, which were running before the restore, are running now: \
+          ${app_services_were_active.join(', ')}. Check them with 'systemctl status' on ${primary_target.peadm::certname()}. \
+          The check failed: ${peadm::result_output($app_services_check, 600)}
+          |- MSG
+        # lint:endignore
+      }
+    }
+  }
 
   # The certs-scope restore re-issues this primary's certificate through the
   # filesystem CA (bumping $cadir/serial), but the database-backed CA restored

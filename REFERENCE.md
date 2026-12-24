@@ -16,6 +16,8 @@
 
 ### Functions
 
+#### Public Functions
+
 * [`peadm::app_db_opts`](#peadm--app_db_opts): Recovery option names of the app databases that exist for a PE version
 * [`peadm::app_db_secret_services`](#peadm--app_db_secret_services): App database options whose data is encrypted with a service's secret keys, mapped to that service
 * [`peadm::assert_supported_architecture`](#peadm--assert_supported_architecture): Assert that the architecture given is a supported one
@@ -40,6 +42,7 @@ primary_host vs replica_host) the node was passed as.
 * [`peadm::get_node_group_environment`](#peadm--get_node_group_environment): check if a custom PE environment is set in pe.conf
 * [`peadm::get_pe_conf`](#peadm--get_pe_conf)
 * [`peadm::get_targets`](#peadm--get_targets): Accept undef or a SingleTargetSpec, and return an Array[Target, 1, 0]. This differs from get_target() in that:   - It returns an Array[Target
+* [`peadm::inventory_name_fix`](#peadm--inventory_name_fix): The inventory change that lets Bolt reach a target by a given name
 * [`peadm::log_plan_parameters`](#peadm--log_plan_parameters)
 * [`peadm::migration_opts_default`](#peadm--migration_opts_default)
 * [`peadm::module_version`](#peadm--module_version)
@@ -48,6 +51,8 @@ primary_host vs replica_host) the node was passed as.
 * [`peadm::pe_db_names`](#peadm--pe_db_names)
 * [`peadm::pe_version_known`](#peadm--pe_version_known): Whether a PE version string can be used to decide which databases exist
 * [`peadm::plan_step`](#peadm--plan_step)
+* [`peadm::private_download_dir`](#peadm--private_download_dir): Makes a directory under the Bolt project's downloads directory that only the user running Bolt can enter.
+* [`peadm::reaches_as`](#peadm--reaches_as): Whether Bolt reaches the given name as the given target
 * [`peadm::recovery_opts_all`](#peadm--recovery_opts_all)
 * [`peadm::recovery_opts_default`](#peadm--recovery_opts_default)
 * [`peadm::sanitize_log_text`](#peadm--sanitize_log_text): Makes arbitrary external text safe to interpolate into a single log line.
@@ -57,8 +62,15 @@ primary_host vs replica_host) the node was passed as.
 * [`peadm::warn_group_rules_overwrite`](#peadm--warn_group_rules_overwrite): Fetch and log the PE Infrastructure Agent group's current rules
 before they get overwritten by a classification reassertion
 
+#### Private Functions
+
+* `peadm::result_output`: The output of a command or task result as one valid UTF-8 line
+without colour codes, for matching or for an error message.
+
 ### Data types
 
+* [`Peadm::Code_manager_file_path`](#Peadm--Code_manager_file_path): The path of a Code Manager private key or OAuth token file that peadm copies as root
+* [`Peadm::Code_manager_setting`](#Peadm--Code_manager_setting): Code Manager settings that peadm::get_code_manager_config may carry from a catalog, by Hiera key
 * [`Peadm::ConvertSteps`](#Peadm--ConvertSteps): type for the different steps where the peadm::convert plan can be started
 * [`Peadm::Download_mode`](#Peadm--Download_mode): download the installer to the bolt node and upload to targets, or let the targets download it directly
 * [`Peadm::Known_hosts`](#Peadm--Known_hosts)
@@ -84,7 +96,7 @@ before they get overwritten by a classification reassertion
 * [`download`](#download): Download a file using curl
 * [`enable_replica`](#enable_replica): Execute the enable replica puppet command
 * [`filesize`](#filesize): Return the size of a file in bytes
-* [`get_code_manager_config`](#get_code_manager_config): Run on a PE primary to read the Code Manager settings of the PE Master node group, for peadm::migrate.
+* [`get_code_manager_config`](#get_code_manager_config): Run on a PE primary to read its Code Manager settings, or, with files_only, the key and token files they name.
 * [`get_group_rules`](#get_group_rules): Run on a PE primary node to return the rules currently applied to the PE Infrastructure Agent group
 * [`get_peadm_config`](#get_peadm_config): Run on a PE primary node to return the currently configured PEAdm parameters
 * [`get_psql_version`](#get_psql_version): Run on a PE PSQL node to return the major version of the PSQL server currently installed
@@ -134,7 +146,7 @@ scope) to an archive that peadm::restore_ca can restore.
 * [`peadm::modify_certificate`](#peadm--modify_certificate): Modify the certificate of one or more targets
 * [`peadm::replace_failed_postgresql`](#peadm--replace_failed_postgresql): Replaces a failed PostgreSQL host
 * [`peadm::restore`](#peadm--restore): Restore puppet primary configuration
-* [`peadm::restore_ca`](#peadm--restore_ca)
+* [`peadm::restore_ca`](#peadm--restore_ca): Restore a CA backup made with peadm::backup_ca onto a primary
 * [`peadm::status`](#peadm--status): Return status information from one or more PE clusters in a table format
 * [`peadm::upgrade`](#peadm--upgrade): Upgrade a PEAdm-managed cluster
 * [`peadm::util::init_db_server`](#peadm--util--init_db_server)
@@ -157,10 +169,13 @@ database) or 'filesystem'.
 install or upgrade will fetch it, so a bad URL or missing network access
 fails the plan before anything has been changed.
 * `peadm::util::code_sync_status`
+* `peadm::util::copy_code_manager_files`: Copies the Code Manager private key and OAuth token files from the primary to a new replica.
 * `peadm::util::copy_file`
 * `peadm::util::db_disable_pglogical`
 * `peadm::util::db_purge`
 * `peadm::util::insert_csr_extension_requests`
+* `peadm::util::recover_certs_restore`: Handle a failed `puppet-backup restore --scope=certs` on a primary:
+recover from the CA database signer failure, or fail the plan.
 * `peadm::util::retrieve_and_upload`
 * `peadm::util::sanitize_pg_pe_conf`
 * `peadm::util::update_classification`: Configure classification
@@ -961,6 +976,28 @@ Data type: `Optional[Integer[1,1]]`
 
 
 
+### <a name="peadm--inventory_name_fix"></a>`peadm::inventory_name_fix`
+
+Type: Puppet Language
+
+The remediation sentence that peadm::migrate and peadm::restore print when
+Bolt does not reach the new primary by its certname (see
+peadm::reaches_as). Each plan adds what to do next. (PE-48713)
+
+#### `peadm::inventory_name_fix(String[1] $name)`
+
+The remediation sentence that peadm::migrate and peadm::restore print when
+Bolt does not reach the new primary by its certname (see
+peadm::reaches_as). Each plan adds what to do next. (PE-48713)
+
+Returns: `String`
+
+##### `name`
+
+Data type: `String[1]`
+
+The name Bolt must reach the target by, spelled as it must be in the inventory.
+
 ### <a name="peadm--log_plan_parameters"></a>`peadm::log_plan_parameters`
 
 Type: Puppet Language
@@ -1100,6 +1137,58 @@ Data type: `String`
 Data type: `Callable`
 
 
+
+### <a name="peadm--private_download_dir"></a>`peadm::private_download_dir`
+
+Type: Ruby 4.x API
+
+Makes a directory under the Bolt project's downloads directory that only the user running Bolt can enter.
+
+#### `peadm::private_download_dir(Pattern[/\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z/] $destination)`
+
+The peadm::private_download_dir function.
+
+Returns: `Variant[Undef, String[1]]` Nothing when the directory is ready, or why it could not be made
+private. The text names the path, which is no secret.
+
+##### `destination`
+
+Data type: `Pattern[/\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z/]`
+
+The destination directory given to download_file: one
+plain directory name, so only a directory under downloads/ is touched.
+
+### <a name="peadm--reaches_as"></a>`peadm::reaches_as`
+
+Type: Puppet Language
+
+Bolt looks a name up in the inventory case-sensitively, by target name or
+alias, while == on two Strings in the Puppet language ignores case. So this
+compares the Targets: a name that differs from the target's name or alias
+only in case is not the target. Used by peadm::migrate and peadm::restore to
+check that Bolt reaches the new primary by its certname (PE-48713).
+
+#### `peadm::reaches_as(String[1] $name, Target $target)`
+
+Bolt looks a name up in the inventory case-sensitively, by target name or
+alias, while == on two Strings in the Puppet language ignores case. So this
+compares the Targets: a name that differs from the target's name or alias
+only in case is not the target. Used by peadm::migrate and peadm::restore to
+check that Bolt reaches the new primary by its certname (PE-48713).
+
+Returns: `Boolean`
+
+##### `name`
+
+Data type: `String[1]`
+
+The name Bolt must resolve, such as a certname.
+
+##### `target`
+
+Data type: `Target`
+
+The target the name must resolve to.
 
 ### <a name="peadm--recovery_opts_all"></a>`peadm::recovery_opts_all`
 
@@ -1241,6 +1330,31 @@ Data type: `Peadm::SingleTargetSpec`
 the target to fetch the PE Infrastructure Agent group's rules from
 
 ## Data types
+
+### <a name="Peadm--Code_manager_file_path"></a>`Peadm::Code_manager_file_path`
+
+A file under /, with no '..' segment, whose path does not end in '/'. The
+file may live anywhere, so the path is not confined to a directory:
+peadm::migrate downloads it as root from the old primary and uploads,
+chmods and chowns it as root at the same path on the new primary, and
+peadm::util::copy_code_manager_files does the same from the primary to a
+new replica, replacing what is there. No control character, Unicode format
+character or line or paragraph separator either, which would change how the
+messages that name it look. This is the check that
+peadm::get_code_manager_config's safe_path? makes too.
+
+Alias of `Pattern[/\A(?!.*\/\.\.(?:\/|\z))\/[^[:cntrl:]\p{Cf}\p{Zl}\p{Zp}]*[^\/[:cntrl:]\p{Cf}\p{Zl}\p{Zp}]\z/]`
+
+### <a name="Peadm--Code_manager_setting"></a>`Peadm::Code_manager_setting`
+
+peadm::migrate passes the settings that the task carries from the old
+primary catalog to peadm::install as pe_conf_data, which overrides peadm own
+pe.conf keys, so no other key may come in this way. These are the task
+CATALOG_SETTINGS, with r10k_known_hosts under the profile name it is carried
+by (CARRIED_AS_PROFILE); spec/type_aliases/code_manager_setting_spec.rb checks
+that they match.
+
+Alias of `Enum['puppet_enterprise::master::code_management::forge_baseurl', 'puppet_enterprise::master::code_management::forge_proxy', 'puppet_enterprise::master::code_management::git_default_ref', 'puppet_enterprise::master::code_management::git_oauth_token', 'puppet_enterprise::master::code_management::git_private_key', 'puppet_enterprise::master::code_management::git_provider', 'puppet_enterprise::master::code_management::git_proxy', 'puppet_enterprise::master::code_management::git_repositories', 'puppet_enterprise::master::code_management::r10k_config_mode', 'puppet_enterprise::master::code_management::r10k_proxy', 'puppet_enterprise::master::code_management::r10k_remote', 'puppet_enterprise::master::code_manager::authenticate_webhook', 'puppet_enterprise::master::code_manager::deploy_pool_cleanup_interval', 'puppet_enterprise::master::code_manager::deploy_pool_size', 'puppet_enterprise::master::code_manager::download_pool_size', 'puppet_enterprise::master::code_manager::environmentdir', 'puppet_enterprise::master::code_manager::full_deploy', 'puppet_enterprise::master::code_manager::git_settings', 'puppet_enterprise::master::code_manager::invalid_branches', 'puppet_enterprise::master::code_manager::private_key', 'puppet_enterprise::master::code_manager::purge_allowlist', 'puppet_enterprise::master::code_manager::r10k_trace', 'puppet_enterprise::master::code_manager::sources', 'puppet_enterprise::master::code_manager::timeouts_deploy', 'puppet_enterprise::master::code_manager::timeouts_fetch', 'puppet_enterprise::master::code_manager::timeouts_hook', 'puppet_enterprise::master::code_manager::timeouts_shutdown', 'puppet_enterprise::master::code_manager::timeouts_sync', 'puppet_enterprise::master::code_manager::timeouts_wait', 'puppet_enterprise::profile::master::r10k_known_hosts']`
 
 ### <a name="Peadm--ConvertSteps"></a>`Peadm::ConvertSteps`
 
@@ -1542,9 +1656,23 @@ Path to the file to return the size of
 
 ### <a name="get_code_manager_config"></a>`get_code_manager_config`
 
-Run on a PE primary to read the Code Manager settings of the PE Master node group, for peadm::migrate.
+Run on a PE primary to read its Code Manager settings, or, with files_only, the key and token files they name.
 
 **Supports noop?** false
+
+#### Parameters
+
+##### `catalog`
+
+Data type: `Optional[Boolean]`
+
+Also read the values that the two Code Manager classes had in the catalog this primary's agent last cached, wherever they were set; name those that hold a secret (for sources and git_repositories, only the entries that hold one, unless all do); check the private key and OAuth token files they name, and the PE Master group's r10k_private_key; list the SSH host keys file's hosts; and note an old catalog or one from another environment, a file to copy that any user can read or write, or Code Manager settings in a Puppet Server conf.d file other than PE's own. Without a cached catalog it can use (missing, not a catalog, not this primary's, or with no puppet_enterprise::profile::master class), notes why and returns the PE Master group's settings only. Fails if the catalog cannot be read or is older than the PE Master group's settings, or if a file is not one to copy. peadm::migrate sets it. Not with files_only.
+
+##### `files_only`
+
+Data type: `Optional[Boolean]`
+
+Instead of the settings, return the private key and OAuth token files to copy to a new replica: the PE Master group's r10k_private_key, and those that the settings in this primary's last cached catalog name. Each is checked as with catalog, and one that is not to be copied is listed, with why, in not_copied. None of the catalog's checks fails the task: without a catalog it can use, with one that cannot be read, or after an unexpected error reading it, it notes why and returns the PE Master group's r10k_private_key only, and it notes a catalog that is old, from another environment, or older than the PE Master group's settings. Not with catalog. peadm::util::copy_code_manager_files, which peadm::add_replica runs, sets it.
 
 ### <a name="get_group_rules"></a>`get_group_rules`
 
@@ -2665,7 +2793,7 @@ Data type: `Peadm::Pe_version`
 
 
 
-Default value: `'2025.12.2'`
+Default value: `'2025.12.3'`
 
 ##### <a name="-peadm--install--dns_alt_names"></a>`dns_alt_names`
 
@@ -2774,8 +2902,19 @@ Default value: `'1y'`
 ### <a name="peadm--migrate"></a>`peadm::migrate`
 
 Migrates a PE installation to new host(s). The old primary's Code Manager
-r10k settings (remote, deploy key, known hosts, git provider) are carried
-across to the new primary; see documentation/migration/migrating.md.
+settings are carried across to the new primary, with the SSH key and OAuth
+token files they name: the r10k settings of its PE Master node group
+(remote, deploy key, known hosts, git provider), and those its last catalog
+used wherever they are set, such as several control repos (sources) set in
+Hiera data in the control repo. Settings from the catalog that hold a secret
+are named, not carried; for sources and git_repositories, only the entries
+that hold one are left out (unless all do, or the catalog marks the setting
+Sensitive). Without a cached catalog that it can use, it carries the PE
+Master group's settings only, and warns. It also warns about an old catalog,
+about a private key that any user can read or write and a token file that
+any user can write, and about SSH host keys and conf.d Code Manager settings
+that the migration backup does not carry. See
+documentation/migration/migrating.md.
 
 #### Parameters
 
@@ -2804,7 +2943,10 @@ The existing PE primary server that will be migrated from
 
 Data type: `Peadm::SingleTargetSpec`
 
-The new server that will become the PE primary server
+The new server that will become the PE primary server.
+Bolt must reach it by its certname: give the target that certname as its name, or set its
+certname var and also add the certname as its alias, spelled exactly as the certname (Bolt names are case-sensitive).
+The plan checks this before it connects to any host.
 
 ##### <a name="-peadm--migrate--upgrade_version"></a>`upgrade_version`
 
@@ -3049,7 +3191,9 @@ This should be the primary puppetserver for the puppet cluster
 
 Data type: `Enum['recovery', 'recovery-db', 'custom', 'migration']`
 
-Choose from `recovery`, `recovery-db`, `custom` and `migration`
+Choose from `recovery`, `recovery-db`, `custom` and `migration`.
+`migration` restores onto a new primary: the plan fails if the cluster configuration does not name the target (its certname) as the primary,
+or names it by a name Bolt does not resolve to the target.
 
 Default value: `'recovery'`
 
@@ -3081,7 +3225,16 @@ Default value: `undef`
 
 ### <a name="peadm--restore_ca"></a>`peadm::restore_ca`
 
-The peadm::restore_ca class.
+Restores the `certs` scope with `puppet-backup restore`, onto the primary the
+backup came from or onto a different (replacement) primary. When the CA is
+stored in the database, puppet-backup from PE 2025.12.2 and 2026.0.2 on can't
+issue a different primary's own certificate from the restored CA
+(PE-49005). The plan then configures the primary again from the restored CA
+files, puts it back on the database CA with a Puppet run, and records the new
+certificate in the CA database.
+
+The plan first reads /etc/puppetlabs/puppetserver/bootstrap.cfg to tell where
+the CA is stored, and fails before restoring anything if it can't.
 
 #### Parameters
 
@@ -3095,19 +3248,19 @@ The following parameters are available in the `peadm::restore_ca` plan:
 
 Data type: `Peadm::SingleTargetSpec`
 
-
+The primary to restore the CA onto.
 
 ##### <a name="-peadm--restore_ca--file_path"></a>`file_path`
 
 Data type: `String`
 
-
+The CA backup archive on the target, as written by peadm::backup_ca.
 
 ##### <a name="-peadm--restore_ca--recovery_directory"></a>`recovery_directory`
 
 Data type: `Optional[String]`
 
-
+Scratch directory puppet-backup unpacks the archive into.
 
 Default value: `'/tmp/peadm_recovery'`
 
