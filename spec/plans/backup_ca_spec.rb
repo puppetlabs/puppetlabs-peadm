@@ -18,16 +18,17 @@ describe 'peadm::backup_ca' do
 
   # Runs the plan with the CA backend check answering `backend`, and returns
   # the plan result and every command run, in order. A command containing
-  # `fail_on` returns an error instead, with `fail_stderr` as its stderr.
+  # `fail_on` returns an error instead, with Bolt's message `fail_msg` and
+  # `fail_stderr` as its stderr.
   # The traversal check (PE-49202) answers `access`.
-  def run_with_ca_backend(backend, plan_params = params, fail_on: nil, access: 'ok', fail_stderr: '')
+  def run_with_ca_backend(backend, plan_params = params, fail_on: nil, access: 'ok', fail_stderr: '', fail_msg: 'failed')
     call_log = []
     allow_any_command.return do |targets:, command:, **|
       call_log << command
       results = targets.map do |target|
         if Array(fail_on).any? { |f| command.include?(f) }
           Bolt::Result.new(target, value: { 'stdout' => '', 'stderr' => fail_stderr },
-                                   error: { 'msg' => 'failed', 'kind' => 'peadm/test-failure' })
+                                   error: { 'msg' => fail_msg, 'kind' => 'peadm/test-failure' })
         else
           stdout = if command.include?('database-storage-service')
                      "#{backend}\n"
@@ -156,6 +157,12 @@ describe 'peadm::backup_ca' do
     expect(result.value.msg).to include('puppet-backup create')
   end
 
+  it "drops the trailing full stop from Bolt's error message in the cleanup warning" do
+    expect_out_message.with_params("Warning: could not remove #{backup_dir} on myserver.example.com (Connection reset); remove it by hand")
+    result, = run_with_ca_backend('database', fail_on: ['puppet-backup create', 'rm -rf'], fail_msg: 'Connection reset.')
+    expect(result).not_to be_ok
+  end
+
   it 'removes nothing when the backup succeeds' do
     result, call_log = run_with_ca_backend('database')
     expect(result).to be_ok
@@ -251,27 +258,22 @@ describe 'peadm::backup_ca' do
     end
 
     # The connection works but the check fails before its echo, e.g. sudo
-    # refuses: the reason is in stderr, not in Bolt's error message.
+    # needs a tty: the reason is in stderr, and Bolt's error message only
+    # gives the exit code.
     it "gives the check's own output when it fails before printing a result" do
+      tty = 'sudo: sorry, you must have a tty to run sudo'
       result, = run_with_ca_backend('database', fail_on: 'runuser -u pe-postgres -- test -x',
-                                                fail_stderr: "sudo: a password is required\n")
+                                                fail_stderr: "#{tty}\n", fail_msg: 'The command failed with exit code 1')
       expect(result).not_to be_ok
       expect(result.value.kind).to eq('peadm/backup-directory-check-failed')
-      expect(result.value.msg).to eq('Could not check whether pe-postgres can traverse /tmp on myserver.example.com: sudo: a password is required')
+      expect(result.value.msg).to eq("Could not check whether pe-postgres can traverse /tmp on myserver.example.com: #{tty}")
     end
 
     # A trailing full stop in Bolt's error message would end up mid-sentence.
     it "drops the trailing full stop from Bolt's error message" do
-      allow_any_command.return do |targets:, command:, **|
-        Bolt::ResultSet.new(targets.map do |target|
-          if command.include?('database-storage-service')
-            Bolt::Result.new(target, value: { 'stdout' => "database\n" })
-          else
-            Bolt::Result.new(target, error: { 'msg' => 'Connection refused.', 'kind' => 'puppetlabs.tasks/connect-error' })
-          end
-        end)
-      end
-      result = run_plan('peadm::backup_ca', params)
+      result, = run_with_ca_backend('database', fail_on: 'runuser -u pe-postgres -- test -x', fail_msg: 'Connection refused.')
+      expect(result).not_to be_ok
+      expect(result.value.kind).to eq('peadm/backup-directory-check-failed')
       expect(result.value.msg).to eq('Could not check whether pe-postgres can traverse /tmp on myserver.example.com: Connection refused')
     end
 

@@ -47,9 +47,11 @@ plan peadm::backup_ca(
       elif ! runuser -u pe-postgres -- true >/dev/null 2>&1; then echo cannot-run; \
       elif runuser -u pe-postgres -- test -x ${shellquote($output_directory)}; then echo ok; else echo denied; fi
       | CMD
-      # The check always ends with an echo, so it fails only when it cannot run
-      # at all (for example the connection fails, or sudo refuses); then fail
-      # with the reason, before anything is created.
+      # The check always ends with an echo, so it fails only when Bolt cannot
+      # run it on the target (for example the connection fails, or privilege
+      # escalation is refused), which is not the cannot-run answer below. Fail
+      # with the reason, before anything is created. The reason is put
+      # mid-sentence, so drop a trailing full stop.
       unless $check.ok {
         $reason = regsubst(peadm::result_output($check, 600), /\.\z/, '')
         fail_plan(
@@ -118,7 +120,8 @@ plan peadm::backup_ca(
     $removed = run_command("rm -rf ${shellquote($backup_directory)}", $target, '_catch_errors' => true)
     unless $removed.ok {
       # Bolt's error message only gives the exit code; rm's output, when there
-      # is any, says why.
+      # is any, says why. The reason is put mid-sentence, so drop a trailing
+      # full stop.
       $reason = regsubst(peadm::result_output($removed.first, 600), /\.\z/, '')
       out::message("Warning: could not remove ${backup_directory} on ${target} (${reason}); remove it by hand")
     }
