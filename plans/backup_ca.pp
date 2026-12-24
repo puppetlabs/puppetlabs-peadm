@@ -50,12 +50,10 @@ plan peadm::backup_ca(
       # The check always ends with an echo, so it fails only when Bolt cannot
       # run it on the target (for example the connection fails, or privilege
       # escalation is refused), which is not the cannot-run answer below. Fail
-      # with the reason, before anything is created. The reason is put
-      # mid-sentence, so drop a trailing full stop.
+      # with the reason, before anything is created.
       unless $check.ok {
-        $reason = regsubst(peadm::result_output($check, 600), /\.\z/, '')
         fail_plan(
-          "Could not check whether pe-postgres can traverse ${output_directory} on ${target}: ${reason}",
+          "Could not check whether pe-postgres can traverse ${output_directory} on ${target}: ${peadm::result_output($check, 600)}",
           'peadm/backup-directory-check-failed',
         )
       }
@@ -120,8 +118,8 @@ plan peadm::backup_ca(
     $removed = run_command("rm -rf ${shellquote($backup_directory)}", $target, '_catch_errors' => true)
     unless $removed.ok {
       # Bolt's error message only gives the exit code; rm's output, when there
-      # is any, says why. The reason is put mid-sentence, so drop a trailing
-      # full stop.
+      # is any, says why (with none, e.g. a lost connection, Bolt's message is
+      # used). The reason is put mid-sentence, so drop a trailing full stop.
       $reason = regsubst(peadm::result_output($removed.first, 600), /\.\z/, '')
       out::message("Warning: could not remove ${backup_directory} on ${target} (${reason}); remove it by hand")
     }

@@ -157,7 +157,8 @@ describe 'peadm::backup_ca' do
     expect(result.value.msg).to include('puppet-backup create')
   end
 
-  it "drops the trailing full stop from Bolt's error message in the cleanup warning" do
+  # The reason sits mid-sentence in the warning, so a trailing full stop goes.
+  it 'drops a trailing full stop from the reason in the cleanup warning' do
     expect_out_message.with_params("Warning: could not remove #{backup_dir} on myserver.example.com (Connection reset); remove it by hand")
     result, = run_with_ca_backend('database', fail_on: ['puppet-backup create', 'rm -rf'], fail_msg: 'Connection reset.')
     expect(result).not_to be_ok
@@ -267,14 +268,6 @@ describe 'peadm::backup_ca' do
       expect(result).not_to be_ok
       expect(result.value.kind).to eq('peadm/backup-directory-check-failed')
       expect(result.value.msg).to eq("Could not check whether pe-postgres can traverse /tmp on myserver.example.com: #{tty}")
-    end
-
-    # A trailing full stop in Bolt's error message would end up mid-sentence.
-    it "drops the trailing full stop from Bolt's error message" do
-      result, = run_with_ca_backend('database', fail_on: 'runuser -u pe-postgres -- test -x', fail_msg: 'Connection refused.')
-      expect(result).not_to be_ok
-      expect(result.value.kind).to eq('peadm/backup-directory-check-failed')
-      expect(result.value.msg).to eq('Could not check whether pe-postgres can traverse /tmp on myserver.example.com: Connection refused')
     end
 
     it 'is skipped for a filesystem-backed CA' do
