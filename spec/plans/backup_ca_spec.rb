@@ -250,6 +250,31 @@ describe 'peadm::backup_ca' do
       expect(call_log).not_to include(ca_export)
     end
 
+    # The connection works but the check fails before its echo, e.g. sudo
+    # refuses: the reason is in stderr, not in Bolt's error message.
+    it "gives the check's own output when it fails before printing a result" do
+      result, = run_with_ca_backend('database', fail_on: 'runuser -u pe-postgres -- test -x',
+                                                fail_stderr: "sudo: a password is required\n")
+      expect(result).not_to be_ok
+      expect(result.value.kind).to eq('peadm/backup-directory-check-failed')
+      expect(result.value.msg).to eq('Could not check whether pe-postgres can traverse /tmp on myserver.example.com: sudo: a password is required')
+    end
+
+    # A trailing full stop in Bolt's error message would end up mid-sentence.
+    it "drops the trailing full stop from Bolt's error message" do
+      allow_any_command.return do |targets:, command:, **|
+        Bolt::ResultSet.new(targets.map do |target|
+          if command.include?('database-storage-service')
+            Bolt::Result.new(target, value: { 'stdout' => "database\n" })
+          else
+            Bolt::Result.new(target, error: { 'msg' => 'Connection refused.', 'kind' => 'puppetlabs.tasks/connect-error' })
+          end
+        end)
+      end
+      result = run_plan('peadm::backup_ca', params)
+      expect(result.value.msg).to eq('Could not check whether pe-postgres can traverse /tmp on myserver.example.com: Connection refused')
+    end
+
     it 'is skipped for a filesystem-backed CA' do
       result, call_log = run_with_ca_backend('filesystem')
       expect(result).to be_ok
