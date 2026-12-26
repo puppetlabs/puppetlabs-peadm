@@ -6,8 +6,9 @@ plan peadm::util::sanitize_pg_pe_conf (
   $primary_target = get_target($primary_host)
 
   $path = '/etc/puppetlabs/enterprise/conf.d/pe.conf'
-  # Ensure the pe.conf file on PostgreSQL nodes has the needed values for
-  # puppet_primary_host and database_host
+  # Ensure the pe.conf file on PostgreSQL nodes sets
+  # puppet_enterprise::puppet_master_host and
+  # puppet_enterprise::puppetdb_database_host
   run_task('peadm::read_file', $targets,
     path => $path,
   ).map |$result| {

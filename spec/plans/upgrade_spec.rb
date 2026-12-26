@@ -80,6 +80,26 @@ describe 'peadm::upgrade' do
     expect(result.value.msg).to include('Puppet Enterprise is installed')
   end
 
+  # An empty pe_build (e.g. after an interrupted install) must stop the
+  # upgrade too, rather than pass an empty version on.
+  it 'fails before upgrading anything when the primary has an empty pe_build' do
+    allow_standard_non_returning_calls
+    expect_task('peadm::read_file')
+      .with_params('path' => '/opt/puppetlabs/server/pe_build')
+      .always_return({ 'content' => "\n" })
+    allow_task('peadm::read_file').with_params('path' => '/etc/puppetlabs/enterprise/conf.d/pe.conf').always_return({ 'content' => '{}' })
+    allow_task('peadm::cert_data').return_for_targets('primary' => trusted_primary)
+    expect_task('peadm::check_pe_master_rules').always_return(pe_rule_check)
+    expect_task('peadm::pe_install').not_be_called
+
+    result = run_plan('peadm::upgrade', 'primary_host' => 'primary', 'version' => '2021.7.9')
+
+    expect(result).not_to be_ok
+    expect(result.value.kind).to eq('peadm/file-not-readable')
+    expect(result.value.msg).to eq('/opt/puppetlabs/server/pe_build on primary is empty or contains only whitespace. ' \
+                                   'Check that Puppet Enterprise is installed on that node.')
+  end
+
   it 'runs with a primary, compilers, but no replica' do
     allow_standard_non_returning_calls
     expect_task('peadm::get_group_rules').return_for_targets('primary' => { '_output' => '{"rules": []}' }).be_called_times(2)

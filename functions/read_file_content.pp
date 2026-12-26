@@ -10,8 +10,9 @@
 # fails, so run_task stops the plan before this function is reached.
 #
 # An empty (or whitespace-only) file also fails: none of the files read this
-# way is usable empty, and an empty pe.conf, for example after an interrupted
-# install, would otherwise fail later with an unclear error.
+# way is usable empty, and an empty pe_version or pe_build, for example after
+# an interrupted install, would otherwise pass an empty version on and fail
+# later with an unclear error.
 #
 # @param result
 #   The peadm::read_file result for one target.
@@ -34,7 +35,7 @@ function peadm::read_file_content(
   } elsif $content =~ String {
     fail_plan("${path} on ${certname} is empty or contains only whitespace. ${hint}", 'peadm/file-not-readable', $details)
   } else {
-    # The task's error is a string; don't rely on that when printing it.
+    # The task's error is a string; don't rely on that, or print an empty one.
     $error = $result.value['error']
     $reason = if $error =~ String[1] { $error } else { 'no content returned' }
     fail_plan("Could not read ${path} on ${certname}: ${reason}. ${hint}", 'peadm/file-not-readable', $details)
