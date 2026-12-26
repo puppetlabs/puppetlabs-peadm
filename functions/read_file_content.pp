@@ -9,6 +9,10 @@
 # (PE-48666). If the file exists but can't be read or decoded, the task itself
 # fails, so run_task stops the plan before this function is reached.
 #
+# An empty (or whitespace-only) file also fails: none of the files read this
+# way is usable empty, and an empty pe.conf, for example after an interrupted
+# install, would otherwise fail later with an unclear error.
+#
 # @param result
 #   The peadm::read_file result for one target.
 # @param path
@@ -16,19 +20,24 @@
 # @param hint
 #   What the operator should check, e.g. that PE is installed on the node.
 #
-# @return [String] The file's content.
+# @return [String] The file's content, which is never empty.
 function peadm::read_file_content(
   Result $result,
   String $path,
   String $hint,
 ) >> String {
   $content = $result.value['content']
-  if $content =~ String {
+  if $content =~ String and !$content.strip.empty {
     $content
   } else {
-    $reason = $result.value['error'] ? {
-      undef   => 'no content returned',
-      default => $result.value['error'],
+    # The task's error is a string; don't rely on that when printing it.
+    $error = $result.value['error']
+    $reason = $content ? {
+      String  => 'the file is empty',
+      default => $error ? {
+        String[1] => $error,
+        default   => 'no content returned',
+      },
     }
     fail_plan(
       "Could not read ${path} on ${result.target.peadm::certname()}: ${reason}. ${hint}",

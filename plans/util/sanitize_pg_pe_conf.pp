@@ -18,7 +18,20 @@ plan peadm::util::sanitize_pg_pe_conf (
       $path,
       'Check that this node is a PE-PostgreSQL server with Puppet Enterprise installed.',
     )
-    $sanitized = $content.parsejson() + {
+    # A JSON parse error quotes the text it could not parse, and pe.conf can
+    # hold credentials, so parse with a default (parsejson then returns it
+    # instead of raising) and fail without showing the content. Only a JSON
+    # object can be merged; null, an array or a string can't.
+    $not_json = 'peadm: pe.conf is not JSON'
+    $pe_conf = $content.parsejson($not_json)
+    unless $pe_conf =~ Hash {
+      fail_plan(
+        "${path} on ${result.target.peadm::certname()} is not a JSON object, so it cannot be updated. Check the file on that node; it is not shown here because it can hold credentials.", # lint:ignore:140chars
+        'peadm/pe-conf-invalid',
+        { 'path' => $path, 'target' => $result.target.peadm::certname() },
+      )
+    }
+    $sanitized = $pe_conf + {
       'puppet_enterprise::puppet_master_host' => $primary_target.peadm::certname(),
       'puppet_enterprise::puppetdb_database_host'      => $result.target.peadm::certname(),
     }

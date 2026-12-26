@@ -49,4 +49,50 @@ describe 'peadm::util::sanitize_pg_pe_conf ' do
     expect(result.value.msg).to include('PE-PostgreSQL')
     expect(result.value.details).to include('path' => '/etc/puppetlabs/enterprise/conf.d/pe.conf', 'target' => 'db1')
   end
+
+  # An empty pe.conf (e.g. after an interrupted install) reads successfully
+  # but parses to nothing; it must fail naming the file, not with a type error.
+  ['', " \n"].each do |content|
+    it "fails naming the file and the node when pe.conf is empty (#{content.inspect})" do
+      allow_any_out_message
+      expect_task('peadm::read_file').always_return('content' => content)
+
+      result = run_plan('peadm::util::sanitize_pg_pe_conf', 'targets' => 'db1', 'primary_host' => 'primary')
+
+      expect(result).not_to be_ok
+      expect(result.value.kind).to eq('peadm/file-not-readable')
+      expect(result.value.msg).to start_with('Could not read /etc/puppetlabs/enterprise/conf.d/pe.conf on db1: the file is empty.')
+      expect(result.value.details).to include('path' => '/etc/puppetlabs/enterprise/conf.d/pe.conf', 'target' => 'db1')
+    end
+  end
+
+  # pe.conf can hold credentials, and a JSON parse error quotes the text it
+  # could not parse, so a corrupt pe.conf must fail without echoing it. A
+  # JSON value that is not an object can't be merged either.
+  ['{"db_password":"s3cret"', '["s3cret"]', 'null'].each do |content|
+    it "fails without echoing pe.conf when it is not a JSON object (#{content})" do
+      allow_any_out_message
+      expect_task('peadm::read_file').always_return('content' => content)
+      expect_upload('/etc/puppetlabs/enterprise/conf.d/pe.conf').not_be_called
+
+      result = run_plan('peadm::util::sanitize_pg_pe_conf', 'targets' => 'db1', 'primary_host' => 'primary')
+
+      expect(result).not_to be_ok
+      expect(result.value.kind).to eq('peadm/pe-conf-invalid')
+      expect(result.value.msg).to eq('/etc/puppetlabs/enterprise/conf.d/pe.conf on db1 is not a JSON object, so it cannot be updated. ' \
+                                     'Check the file on that node; it is not shown here because it can hold credentials.')
+      expect(result.value.details).to include('path' => '/etc/puppetlabs/enterprise/conf.d/pe.conf', 'target' => 'db1')
+    end
+  end
+
+  # The task's error is a string, but the function must not depend on that.
+  it 'does not print an error value that is not a string' do
+    allow_any_out_message
+    expect_task('peadm::read_file').always_return('content' => nil, 'error' => { 'nested' => 'value' })
+
+    result = run_plan('peadm::util::sanitize_pg_pe_conf', 'targets' => 'db1', 'primary_host' => 'primary')
+
+    expect(result.value.kind).to eq('peadm/file-not-readable')
+    expect(result.value.msg).to start_with('Could not read /etc/puppetlabs/enterprise/conf.d/pe.conf on db1: no content returned.')
+  end
 end
