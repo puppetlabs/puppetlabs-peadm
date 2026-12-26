@@ -20,29 +20,23 @@
 # @param hint
 #   What the operator should check, e.g. that PE is installed on the node.
 #
-# @return [String] The file's content, which is never empty.
+# @return [String] The file's content, which is never empty or only whitespace.
 function peadm::read_file_content(
   Result $result,
   String $path,
   String $hint,
 ) >> String {
+  $certname = $result.target.peadm::certname()
+  $details = { 'path' => $path, 'target' => $certname }
   $content = $result.value['content']
   if $content =~ String and !$content.strip.empty {
     $content
+  } elsif $content =~ String {
+    fail_plan("${path} on ${certname} is empty or contains only whitespace. ${hint}", 'peadm/file-not-readable', $details)
   } else {
     # The task's error is a string; don't rely on that when printing it.
     $error = $result.value['error']
-    $reason = $content ? {
-      String  => 'the file is empty',
-      default => $error ? {
-        String[1] => $error,
-        default   => 'no content returned',
-      },
-    }
-    fail_plan(
-      "Could not read ${path} on ${result.target.peadm::certname()}: ${reason}. ${hint}",
-      'peadm/file-not-readable',
-      { 'path' => $path, 'target' => $result.target.peadm::certname() },
-    )
+    $reason = if $error =~ String[1] { $error } else { 'no content returned' }
+    fail_plan("Could not read ${path} on ${certname}: ${reason}. ${hint}", 'peadm/file-not-readable', $details)
   }
 }
