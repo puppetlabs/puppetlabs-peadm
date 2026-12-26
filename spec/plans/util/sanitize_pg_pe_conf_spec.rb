@@ -27,14 +27,7 @@ describe 'peadm::util::sanitize_pg_pe_conf ' do
   # database hosts, uploads it back, and logs only the node, not pe.conf
   # (which can hold credentials).
   it 'merges the primary and database hosts into the pe.conf it read' do
-    # An out::message stub only proves its own message was sent; BoltSpec
-    # ignores other messages. Record them all to prove pe.conf isn't logged.
-    messages = []
-    allow(executor).to receive(:publish_event).and_wrap_original do |original, event|
-      messages << event[:message] if event[:type] == :message
-      original.call(event)
-    end
-    allow_any_out_message
+    messages = record_messages
     expect_task('peadm::read_file').always_return('content' => '{"foo":"bar","db_password":"s3cret"}')
     uploaded = nil
     allow_any_upload.return do |targets:, source:, destination:, **|
@@ -119,7 +112,9 @@ describe 'peadm::util::sanitize_pg_pe_conf ' do
 
       expect(result).not_to be_ok
       expect(result.value.kind).to eq('peadm/file-not-readable')
-      expect(result.value.msg).to start_with('Could not read /etc/puppetlabs/enterprise/conf.d/pe.conf on db1: no content returned.')
+      expect(result.value.msg).to eq("Could not read #{pe_conf_path} on db1: no content returned. " \
+                                     'Check that this node is a PE-PostgreSQL server with Puppet Enterprise installed.')
+      expect(plan_details(result)).to eq('path' => pe_conf_path, 'target' => 'db1')
     end
   end
 end

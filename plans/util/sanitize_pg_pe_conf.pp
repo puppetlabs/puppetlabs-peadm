@@ -12,8 +12,9 @@ plan peadm::util::sanitize_pg_pe_conf (
   run_task('peadm::read_file', $targets,
     path => $path,
   ).map |$result| {
-    # pe.conf can hold credentials, so this plan never prints it. (Bolt's own
-    # debug log and --stream output still show the task's raw result.)
+    # pe.conf can hold credentials, so this plan never prints it. Bolt itself
+    # still records the task's raw result: in its info-level logs (including
+    # bolt-debug.log), and on the console with --verbose or --stream.
     $certname = $result.target.peadm::certname()
     out::message("Sanitizing pe.conf on ${certname}")
     $content = peadm::read_file_content(
@@ -22,10 +23,11 @@ plan peadm::util::sanitize_pg_pe_conf (
       'Check that this node is a PE-PostgreSQL server with Puppet Enterprise installed.',
     )
     # A JSON parse error can quote the text it could not parse, so parse with
-    # a default (parsejson then returns it instead of raising) and fail
-    # without showing the content. Only a JSON object can be merged; anything
-    # else (null, an array, a string, a number) can't. The default is only a
-    # marker that is not a Hash; it is never shown.
+    # a default (parsejson returns it instead of raising, and also for JSON
+    # null or false) and fail without showing the content. Only a JSON object
+    # can be merged; anything else (null, a boolean, an array, a string, a
+    # number) can't. The default is only a marker that is not a Hash; it is
+    # never shown.
     $not_json = 'peadm: pe.conf is not JSON'
     $pe_conf = $content.parsejson($not_json)
     unless $pe_conf =~ Hash {
