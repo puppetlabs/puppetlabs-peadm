@@ -402,4 +402,21 @@ describe 'peadm::subplans::configure' do
                        'final_agent_state' => 'stopped')).to be_ok
     end
   end
+
+  # PE-48666: with ldap_config, an unreadable pe_version must fail naming the
+  # file and the primary, not with a chomp type error.
+  describe 'ldap_config when the primary has no readable pe_version' do
+    it 'fails naming the file and the primary, before configuring LDAP' do
+      allow_standard_calls!
+      expect_task('peadm::read_file').with_params('path' => '/opt/puppetlabs/server/pe_version').always_return({ 'content' => nil, 'error' => 'File does not exist or is not readable' })
+      expect_task('peadm::pe_ldap_config').not_be_called
+
+      result = run_plan('peadm::subplans::configure', 'primary_host' => 'primary', 'ldap_config' => valid_ldap_config)
+
+      expect(result).not_to be_ok
+      expect(result.value.kind).to eq('peadm/file-not-readable')
+      expect(result.value.msg).to start_with('Could not read /opt/puppetlabs/server/pe_version on primary: File does not exist or is not readable.')
+      expect(result.value.msg).to include('Puppet Enterprise is installed')
+    end
+  end
 end

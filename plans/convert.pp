@@ -121,10 +121,12 @@ plan peadm::convert (
   }
 
   # Know what version of PE the current targets are
-  # TODO PE-48666: content is null when the file is missing; fail with a message naming it.
-  $pe_version = run_task('peadm::read_file', $primary_target,
-    path => '/opt/puppetlabs/server/pe_version',
-  )[0][content].chomp
+  $pe_version_path = '/opt/puppetlabs/server/pe_version'
+  $pe_version = peadm::read_file_content(
+    run_task('peadm::read_file', $primary_target, path => $pe_version_path)[0],
+    $pe_version_path,
+    'Check that Puppet Enterprise is installed on that node.',
+  ).chomp
 
   # Figure out if this PE cluster has been configured with peadm or pe_xl
   # before

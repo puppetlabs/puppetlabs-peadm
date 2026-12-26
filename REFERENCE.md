@@ -64,6 +64,8 @@ before they get overwritten by a classification reassertion
 
 #### Private Functions
 
+* `peadm::read_file_content`: The content of a file read with the peadm::read_file task, or fail
+the plan with a message that names the file and the node.
 * `peadm::result_output`: The output of a command or task result as one valid UTF-8 line
 without colour codes, for matching or for an error message.
 

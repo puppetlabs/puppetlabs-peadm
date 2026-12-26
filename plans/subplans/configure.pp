@@ -158,10 +158,12 @@ plan peadm::subplans::configure (
   }
 
   if $ldap_config {
-    # TODO PE-48666: content is null when the file is missing; fail with a message naming it.
-    $pe_version = run_task('peadm::read_file', $primary_target,
-      path => '/opt/puppetlabs/server/pe_version',
-    )[0][content].chomp
+    $pe_version_path = '/opt/puppetlabs/server/pe_version'
+    $pe_version = peadm::read_file_content(
+      run_task('peadm::read_file', $primary_target, path => $pe_version_path)[0],
+      $pe_version_path,
+      'Check that Puppet Enterprise is installed on that node.',
+    ).chomp
 
     # Run the task to configure ldap
     $ldap_result = run_task('peadm::pe_ldap_config', $primary_target,
